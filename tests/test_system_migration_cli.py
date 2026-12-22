@@ -40,10 +40,6 @@ class SystemMigrationCliTests(unittest.TestCase):
             self.assertEqual(system_migration_cli.main(["plan", "/tmp/system.json"]), 0)
         plan.assert_called_once_with("/tmp/system.json", target_architecture=None)
 
-
-if __name__ == "__main__":
-    unittest.main()
-
     def test_compare_renders_human_report_and_returns_ready_status(self):
         report = type("Report", (), {"ready": True})()
         with patch("apt_pacman_bridge.system_migration_cli.compare_system_manifest", return_value=report) as compare, \
@@ -66,3 +62,30 @@ if __name__ == "__main__":
         with patch("apt_pacman_bridge.system_migration_cli.compare_system_manifest", return_value=report), \
              patch("apt_pacman_bridge.system_migration_cli.render_system_migration_comparison"):
             self.assertEqual(system_migration_cli.main(["compare", "/tmp/source.json"]), 1)
+
+    def test_resolve_routes_human_plan_and_ready_status(self):
+        plan = type("Plan", (), {"ready": True})()
+        with patch("apt_pacman_bridge.system_migration_cli.resolve_system_manifest_dependencies", return_value=plan) as resolve, \
+             patch("apt_pacman_bridge.system_migration_cli.render_system_migration_dependency_plan") as render:
+            self.assertEqual(system_migration_cli.main(["resolve", "/tmp/source.json"]), 0)
+        resolve.assert_called_once_with("/tmp/source.json")
+        render.assert_called_once_with(plan)
+
+    def test_resolve_json_renders_machine_plan(self):
+        plan = type("Plan", (), {"ready": True})()
+        with patch("apt_pacman_bridge.system_migration_cli.resolve_system_manifest_dependencies", return_value=plan), \
+             patch("apt_pacman_bridge.system_migration_cli.render_system_migration_dependency_plan_json") as render_json, \
+             patch("apt_pacman_bridge.system_migration_cli.render_system_migration_dependency_plan") as render:
+            self.assertEqual(system_migration_cli.main(["resolve", "/tmp/source.json", "--json"]), 0)
+        render_json.assert_called_once_with(plan)
+        render.assert_not_called()
+
+    def test_resolve_returns_blocked_status(self):
+        plan = type("Plan", (), {"ready": False})()
+        with patch("apt_pacman_bridge.system_migration_cli.resolve_system_manifest_dependencies", return_value=plan), \
+             patch("apt_pacman_bridge.system_migration_cli.render_system_migration_dependency_plan"):
+            self.assertEqual(system_migration_cli.main(["resolve", "/tmp/source.json"]), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

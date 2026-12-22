@@ -488,6 +488,27 @@ Comparison reads the sync databases already present on the destination. It does 
 
 READY means the current target state has no detected missing package/architecture blockers for the inventory comparison. It is not a completed migration, a guarantee that foreign build recipes still work, a full application/service/data backup, or an automatic migration executor.
 
+
+## 18. Migration Dependency Resolution
+
+After comparing a source manifest with the actual destination, produce a read-only dependency plan using the destination's current Pacman repositories and sync databases:
+
+~~~bash
+# Human-readable dependency plan
+apt-pacman-bridge system-migration resolve ~/Backups/system-migration.json
+
+# Machine-readable plan for review/automation
+apt-pacman-bridge system-migration resolve ~/Backups/system-migration.json --json
+~~~
+
+The resolver passes missing repository-backed source packages to Pacman's sync-only dry-run solver (pacman -Sp --needed). It reports the selected package versions/repositories/architectures, additional dependencies required by the destination's package versions, estimated download size, desired explicit/dependency install reasons, and dependency-first transaction groups. Cycles are kept together. Pacman metadata for each selected package is checked against the dry-run selection.
+
+Missing foreign packages remain manual rebuild/reinstall blockers. Missing exact-name source packages unavailable in the destination sync databases and incompatible package architectures also block the plan. The resolver does not guess that a similarly named repository package is a safe replacement for a foreign package.
+
+The command exits 0 when no blockers remain (READY) and 1 when manual or package-resolution blockers remain (BLOCKED). A READY plan is not an instruction to install packages one by one: use a single reviewed Pacman transaction so Pacman can preserve dependency and conflict semantics. The reported ordering is for audit/review only.
+
+Resolution uses the sync databases already present on the destination and never runs pacman -Sy. It does not download package archives, install/remove/upgrade packages, change install reasons, or rebuild foreign packages. Target inventory, sync catalogue, architecture configuration, dry-run package set and selected package metadata are rechecked after planning; a concurrent change aborts the result.
+
 ## Current limitations
 
 - Recursive closure supports the documented APT pin subset and APT `Provides` virtual-package subset. It does not implement every `/etc/apt/preferences` selector, Pacman virtual-provider enumeration, Recommends/Suggests, build profiles, or every Debian relationship semantic. APT-derived packages are limited to 64 and 8 GiB total archive size.

@@ -191,6 +191,26 @@ class SystemMigrationTests(unittest.TestCase):
         from apt_pacman_bridge.system_migration import _split_package_values
         self.assertEqual(_split_package_values(parsed["demo"]["Depends On"]), ["glibc", "openssl"])
 
+    def test_parser_supports_multiple_pacman_sync_info_records(self):
+        from apt_pacman_bridge.system_migration import _parse_info
+
+        parsed = _parse_info(
+            "Repository      : core\n"
+            "Name            : alpha\n"
+            "Version         : 1.0-1\n"
+            "Architecture    : x86_64\n"
+            "Depends On      : beta\n"
+            "Repository      : extra\n"
+            "Name            : beta\n"
+            "Version         : 2.0-1\n"
+            "Architecture    : any\n"
+            "Depends On      : None\n"
+        )
+        self.assertEqual(set(parsed), {"alpha", "beta"})
+        self.assertEqual(parsed["alpha"]["Repository"], "core")
+        self.assertEqual(parsed["beta"]["Repository"], "extra")
+        self.assertEqual(parsed["beta"]["Architecture"], "any")
+
     def test_parser_supports_installed_from_before_name(self):
         parsed = _parse_info("Installed From  : core\nName            : alpha\nVersion         : 1\n\nInstalled From  : None\nName            : beta\nVersion         : 2\n")
         self.assertEqual(parsed["alpha"]["Installed From"], "core")

@@ -5,6 +5,11 @@ from __future__ import annotations
 
 import argparse
 
+from .system_migration_resolution import (
+    render_system_migration_dependency_plan,
+    render_system_migration_dependency_plan_json,
+    resolve_system_manifest_dependencies,
+)
 from .system_migration import (
     compare_system_manifest,
     export_system_manifest,
@@ -34,6 +39,12 @@ def _parser() -> argparse.ArgumentParser:
     )
     compare.add_argument("manifest")
     compare.add_argument("--json", action="store_true", help="emit a machine-readable comparison report")
+    resolve = commands.add_parser(
+        "resolve",
+        help="resolve a destination dependency closure and install ordering without applying it",
+    )
+    resolve.add_argument("manifest")
+    resolve.add_argument("--json", action="store_true", help="emit a machine-readable dependency plan")
     return parser
 
 
@@ -55,4 +66,11 @@ def main(argv: list[str]) -> int:
         else:
             render_system_migration_comparison(report)
         return 0 if report.ready else 1
+    if args.action == "resolve":
+        plan = resolve_system_manifest_dependencies(args.manifest)
+        if args.json:
+            render_system_migration_dependency_plan_json(plan)
+        else:
+            render_system_migration_dependency_plan(plan)
+        return 0 if plan.ready else 1
     return 2

@@ -122,7 +122,7 @@ def _parse_info(output: str) -> dict[str, dict[str, str]]:
         if match:
             key, value = match.group(1).strip(), match.group(2).strip()
             if ((key == "Name" and "Name" in current)
-                    or (key == "Installed From" and "Name" in current)):
+                    or (key in {"Installed From", "Repository"} and "Name" in current)):
                 finish()
                 current = {}
             current[key] = value

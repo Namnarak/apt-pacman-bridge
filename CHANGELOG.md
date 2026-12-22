@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.18.0 - Migration Dependency Resolution (experimental)
+
+- Added system-migration resolve MANIFEST [--json] to create a read-only, destination-specific dependency plan from a verified full-system source manifest.
+- Uses the destination's existing Pacman sync databases and pacman -Sp --needed --print-format as the authoritative transaction/dependency solver; selected candidates are inspected with pacman -Si.
+- Reports requested roots, the complete Pacman transaction package set, additional target-only dependencies, selected repository/version/architecture/download-size metadata and an estimated total download size.
+- Builds dependency-first transaction groups from selected target package metadata, keeps strongly connected dependency cycles together and reports ambiguous provider ordering without guessing; exposes the intended explicit/dependency install reason for each selected package.
+- Separates missing explicit/dependency repository packages, missing foreign packages requiring manual rebuild/review, incompatible architectures and Pacman resolver failures as blockers.
+- Rechecks the target package inventory, sync catalogue, architecture configuration, dry-run package set and selected package metadata to reject concurrent target or sync-database changes.
+- The resolver never refreshes repositories, downloads archives, installs/removes/upgrades packages, changes package reasons or rebuilds foreign packages. The displayed order is informational; repository packages must remain one Pacman transaction.
+
 ## 0.17.0 - Destination Migration Comparison (experimental)
 
 - Added system-migration compare MANIFEST [--json] to compare a verified source manifest with the current destination machine's installed Pacman database, configured repositories and existing sync package databases.
