@@ -1,18 +1,101 @@
-# APT-Pacman Bridge
+<div align="center">
+<h1>APT-Pacman Bridge</h1>
+<p><strong>Bring selected APT workflows to pacman-based Linux — without pretending Debian and Arch are the same.</strong></p>
+<p>
+  <a href="https://github.com/Namnarak/apt-pacman-bridge/releases/latest"><img src="https://img.shields.io/github/v/release/Namnarak/apt-pacman-bridge?display_name=tag&style=for-the-badge" alt="Latest release"></a>
+  <a href="https://github.com/Namnarak/apt-pacman-bridge/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Namnarak/apt-pacman-bridge/ci.yml?branch=main&style=for-the-badge&label=CI" alt="CI status"></a>
+  <a href="https://github.com/Namnarak/apt-pacman-bridge/blob/main/LICENSE"><img src="https://img.shields.io/github/license/Namnarak/apt-pacman-bridge?style=for-the-badge" alt="GPL-3.0-only"></a>
+  <img src="https://img.shields.io/badge/python-3.11%2B-3776ab?style=for-the-badge&logo=python&logoColor=white" alt="Python 3.11 or newer">
+  <img src="https://img.shields.io/badge/status-experimental-f59e0b?style=for-the-badge" alt="Experimental">
+</p>
+<p>
+  <a href="#documentation">Documentation</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#full-system-migration">Migration</a> ·
+  <a href="#current-limitations">Limitations</a> ·
+  <a href="https://github.com/Namnarak/apt-pacman-bridge/releases">Releases</a>
+</p>
+</div>
 
-**Version:** `0.17.0` · **Status:** experimental / alpha · **License:** GPL-3.0-only
+---
 
-APT-Pacman Bridge brings a carefully scoped set of APT workflows to pacman-based Linux distributions. It does not claim that Debian and Arch packages or their lifecycle semantics are interchangeable.
+## What is APT-Pacman Bridge?
 
-The project now has three distinct paths:
+APT-Pacman Bridge is a compatibility and package-management toolkit for Arch-based systems. It connects selected Debian package workflows to native Pacman operations through verified metadata, controlled package conversion, dependency planning and explicit transactions.
 
-- A generic HTTPS APT repository engine that adds sources, verifies signed Release metadata, refreshes package indexes and searches package metadata.
-- A restricted Debian package converter that builds native pacman packages from eligible, script-free `.deb` archives.
-- A separate Anthropic Claude Desktop provider retained from the original implementation.
+It is **not a complete APT or DPKG replacement**. Debian and Arch use different package formats, dependency rules and lifecycle hooks, so unsupported or unsafe cases are rejected or delegated rather than silently treated as equivalent.
 
-Unimplemented APT/DNF/DPKG commands continue to fall back to the optional, separately installed `big-pkg-installer` compatibility module when available.
+## What it can do
 
-## 1. Configure an APT repository
+| Package delivery | Package lifecycle | Full-system migration |
+|---|---|---|
+| Configure and verify HTTPS APT repositories | Track Bridge-managed package ownership and provenance | Export complete Pacman package inventories |
+| Resolve recursive Debian dependencies | Inspect history, drift and archive integrity | Compare source and destination machines |
+| Convert eligible .deb files into Pacman packages | Plan and execute supported upgrades | Resolve destination dependency closures |
+| Apply package aliases, pins and virtual providers | Backup, restore and rollback managed state | Approve, apply, recover and roll back migrations |
+
+### Package installation flow
+
+~~~mermaid
+flowchart LR
+    A["Signed APT repository"] --> B["Dependency resolver"]
+    B --> C["DEB verification"]
+    C --> D["Pacman package build"]
+    D --> E["Combined Pacman preflight"]
+    E --> F["Confirmed transaction"]
+    F --> G["Lifecycle journal"]
+~~~
+
+## Quick start
+
+The Bridge uses a reviewed repository key. Obtain it from the vendor and verify its complete fingerprint through an independent trusted channel before configuring the source.
+
+~~~bash
+# Add a verified HTTPS APT source
+apt-pacman-bridge repo add \
+  --name vendor \
+  --uri https://packages.example/linux/ \
+  --suite stable \
+  --component main \
+  --keyring /absolute/path/vendor-archive-keyring.asc \
+  --fingerprint FULL_40_OR_64_CHARACTER_FINGERPRINT
+
+# Refresh and inspect its package index
+apt-pacman-bridge repo update vendor
+apt-pacman-bridge repo search demo-app
+apt-pacman-bridge repo show demo-app --repo vendor
+
+# Resolve dependencies and build without installing
+apt-pacman-bridge repo install demo-app --repo vendor --build-only
+~~~
+
+For local Debian packages:
+
+~~~bash
+apt-pacman-bridge deb inspect ./application.deb
+apt-pacman-bridge deb build ./application.deb --output-dir ./dist
+apt-pacman-bridge deb install ./application.deb
+~~~
+
+The repository and DEB installation paths verify package metadata and preflight the complete Pacman package set before installation. The converter rejects unsupported Debian lifecycle features instead of executing or silently discarding them.
+
+## Documentation
+
+- [Repository and package installation](#repository-and-package-installation)
+- [Package lifecycle and upgrades](#package-lifecycle-and-upgrades)
+- [Full-system migration](#full-system-migration)
+- [Current limitations](#current-limitations)
+- [Development and tests](#development-and-tests)
+- [Third-party integration](#third-party-integration)
+- [License](#license)
+
+---
+
+## Repository and package installation
+
+Configure signed HTTPS sources, resolve Debian dependencies, convert eligible DEB archives and maintain reviewed package-name mappings.
+
+### 1. Configure an APT repository
 
 Obtain the repository public key from the vendor's official instructions. Verify its full fingerprint through an independent trusted channel before adding it. The bridge never downloads and automatically trusts an unknown key.
 
@@ -36,7 +119,7 @@ The repository engine accepts HTTPS sources only, pins a complete OpenPGP finger
 
 Repository configuration is stored under `$XDG_CONFIG_HOME/apt-pacman-bridge/sources.d/` (default `~/.config/apt-pacman-bridge/sources.d/`). Cached metadata and downloaded `.deb` archives are stored under `$XDG_CACHE_HOME/apt-pacman-bridge/repositories/` (default `~/.cache/apt-pacman-bridge/repositories/`).
 
-## 2. Install from a configured APT repository
+### 2. Install from a configured APT repository
 
 Refresh the source first, then install one or more packages:
 
@@ -63,7 +146,7 @@ The resolver plans the entire closure before downloading. It is limited to 64 AP
 
 Omit `--build-only` to pass the generated package set to Pacman for its normal transaction prompt. `--yes` requests Pacman's `--noconfirm` behavior; use it only when the complete closure is understood.
 
-## 3. Inspect or convert a local .deb
+### 3. Inspect or convert a local .deb
 
 ```bash
 apt-pacman-bridge deb inspect ./application.deb
@@ -79,7 +162,7 @@ The current converter rejects packages that contain Debian `preinst`, `postinst`
 
 It also rejects unsafe `ar` member names, unsafe archive paths, writes through earlier symlinks, unsupported special files, oversized archives, unresolved dependencies, installed package conflicts, file collisions and implicit parent directories that would traverse an existing symlink. Each final pacman package is checked for its name, mapped version and architecture, and scanned for scriptlets/hooks. The combined package set is passed through one `pacman -Up` transaction preflight before artifacts are published or returned.
 
-## 4. Debian-to-pacman package names
+### 4. Debian-to-pacman package names
 
 Package names are mapped by identity by default. If a Debian dependency has a different Arch package name, create `~/.config/apt-pacman-bridge/package-map.toml`:
 
@@ -99,7 +182,7 @@ The resolver supports common `Pre-Depends`/`Depends` relations, simple version c
 
 Debian epochs and revisions are mapped into a pacman version string (for example, a Debian `1.2.3-1ubuntu1` becomes a pacman `1.2.3+deb1ubuntu1-1`). This preserves common numeric and tilde ordering cases, but is not a universal replacement for `dpkg` version semantics.
 
-## 5. Compatibility Database
+### 5. Compatibility Database
 
 Use the compatibility database to keep reviewed Debian-to-pacman aliases in one place instead of manually editing `package-map.toml`:
 
@@ -126,7 +209,13 @@ Name suggestions use only local Pacman sync database package names and fuzzy str
 
 Version comparison remains separate from name mapping. By default, a mapping only establishes a package-name alias; Debian version constraints are not applied to the mapped Pacman package. Enable `--version-compatible` only when the evidence specifically documents that the two package version schemes can be compared. This setting is stored per Debian package mapping.
 
-## 6. Package Lifecycle Manager
+---
+
+## Package lifecycle and upgrades
+
+Track packages managed by the Bridge, inspect transaction history, maintain verified archives, and plan or execute supported upgrades with recovery options.
+
+### 6. Package Lifecycle Manager
 
 Every install performed through the bridge's generic DEB/repository path now records package ownership and provenance after Pacman confirms the expected package version is installed. The local state file is `$XDG_STATE_HOME/apt-pacman-bridge/lifecycle.json` (default `~/.local/state/apt-pacman-bridge/lifecycle.json`). The directory is mode `0700`, the state file is mode `0600`, writes are atomic, and updates are serialized with an advisory lock.
 
@@ -193,7 +282,7 @@ Transaction records include package identities, DEB/repository provenance, sourc
 
 Only installations performed through the lifecycle-enabled bridge code are tracked. Packages already installed before this version are not retroactively claimed or eligible for lifecycle removal. `apt remove`/`apt purge` semantics remain delegated; use the explicit `lifecycle remove` command for bridge-managed packages.
 
-## 7. Recursive Dependency Closure Resolver
+### 7. Recursive Dependency Closure Resolver
 
 The repository installer now builds a closure from signed APT Packages metadata before downloading any DEB:
 
@@ -210,7 +299,7 @@ Every chosen archive is downloaded only after the complete graph resolves. The b
 
 All enabled repositories that support the host architecture must have usable, verified cached indexes for an unrestricted closure. `--repo NAME` narrows APT dependency candidates to that repository. The resolver applies the optional APT-style pin preferences described below. Without matching rules it uses default priority 500, then the newest satisfying Debian version and stable repository order for equal versions, preferring the requesting package's repository on a tie.
 
-## 8. APT-style Pinning and Virtual Packages
+### 8. APT-style Pinning and Virtual Packages
 
 The bridge accepts a deliberately small, explicit APT-style pin file at `~/.config/apt-pacman-bridge/preferences.toml` (or `$XDG_CONFIG_HOME/apt-pacman-bridge/preferences.toml`). When the file is absent, repository candidates use default priority `500`.
 
@@ -248,7 +337,7 @@ The resolver indexes `Provides` from refreshed APT Packages records. It can sati
 
 The implemented virtual-provider index is built from APT metadata. It does not enumerate arbitrary `Provides` fields from installed or sync-database Pacman packages; use a reviewed compatibility mapping or a concrete Pacman package name for those providers.
 
-## 9. Upgrade Planner and Dependency Impact
+### 9. Upgrade Planner and Dependency Impact
 
 The planner compares the original Debian version saved in the Bridge Lifecycle Registry with candidates from cached, signature-verified APT indexes. It only evaluates packages installed through Bridge-managed Debian identities (`apt-repository` or `local-deb` provenance). Native Pacman packages, untracked packages, missing identities, and package names that cannot be matched safely are never guessed.
 
@@ -269,7 +358,7 @@ Choose exactly one mode: `--plan-only` reads installed Pacman metadata and cache
 
 The optional `held_packages` array in `preferences.toml` marks exact Debian package names as held for this planner. It is a Bridge-local policy, not an implementation of `apt-mark hold`. A held package may satisfy a dependency if its currently installed version already meets the constraint; if a newer held archive would be required, the entire plan is blocked instead of bypassing the hold.
 
-## 10. Confirmed Upgrade Transaction Executor
+### 10. Confirmed Upgrade Transaction Executor
 
 The planner can now execute a selected upgrade closure through one lifecycle-aware Pacman transaction. The executor always replans against the current Pacman database and current Lifecycle Registry at the start of the command; it never applies an old saved plan.
 
@@ -296,7 +385,7 @@ The executor refuses to run package builds as root, refuses stale installed-stat
 
 The explicit `--apply` flag permits package changes only after the user confirms. `--yes` is a separate, explicit non-interactive consent flag and is valid only with `--apply`. If confirmation is declined, temporary Pacman build artifacts are discarded and no package transaction or Lifecycle upgrade record is started; verified DEB archives may remain in the repository cache, and the already-verified previous-version archive copies may remain in the private Lifecycle archive store. `--plan-only` remains the default workflow to inspect impact. This executor uses the existing script-free DEB converter and does not run Debian maintainer scripts. It is not a general system upgrade command and does not upgrade native Pacman packages or untracked packages.
 
-## 11. Upgrade Recovery and Rollback Manager
+### 11. Upgrade Recovery and Rollback Manager
 
 Every newly installed Bridge package now has a verified archive copy in the private Lifecycle archive store. Before an upgrade can proceed, the executor must preserve the exact previous archive for every already-installed package in the closure. It first uses the stored archive; for older managed entries without one, it searches the configured Pacman cache and the historical Bridge build cache and imports a candidate only when its Pacman name/version and SHA-256 match Lifecycle metadata. If no exact previous artifact exists, the upgrade is blocked before confirmation rather than creating a rollback journal that cannot be honored.
 
@@ -320,7 +409,7 @@ Rollback restores only packages that were installed before the upgrade. Newly in
 
 Upgrades created by v0.10.0 or earlier do not contain the new rollback journal and cannot be rolled back by this manager. Existing installed packages from before archive retention was added can be upgraded only when their old archive can be found and its bytes match the previously recorded Lifecycle artifact digest. Rollback is package-version restoration, not a filesystem snapshot or a general system rollback. Packages changed outside the Bridge after the upgrade cause a hard blocker. No live rollback or package mutation was performed while building this release.
 
-## 12. Lifecycle Archive Store Maintenance
+### 12. Lifecycle Archive Store Maintenance
 
 The archive store can now be inspected and maintained without guessing which files are disposable:
 
@@ -347,7 +436,7 @@ Pruning is conservative. It only considers regular files with the Bridge archive
 
 The archive-maintenance lock serializes retention writes and package install/upgrade/rollback transactions against pruning. Pruning also holds the Lifecycle state lock while scanning, confirming and deleting, then rechecks candidate names, hashes, sizes and modification times immediately before unlinking. No archive is removed if the candidate set changed after confirmation. The archive store is not automatically garbage-collected: run `archive list` and `archive prune --plan-only` when disk cleanup is needed.
 
-## 13. Lifecycle Backup and Restore
+### 13. Lifecycle Backup and Restore
 
 Create a portable `.apb` ZIP bundle containing the Lifecycle registry and every package archive still referenced by managed package ownership, an eligible upgrade rollback journal, or a pending/failed/incomplete transaction:
 
@@ -377,7 +466,7 @@ Backup creation and restore coordinate with the archive-maintenance and Lifecycl
 
 The `.apb` bundle is **not encrypted**. It contains local package archives and package/repository provenance history; protect the destination with user-only filesystem permissions and use encrypted storage/transfer when necessary. The SHA-256 manifest detects corruption and mismatch, but it is not a cryptographic signature or proof of who created the backup. Store backups outside `$XDG_STATE_HOME/apt-pacman-bridge/`.
 
-## 14. Lifecycle Audit and State Reconciliation
+### 14. Lifecycle Audit and State Reconciliation
 
 Run a read-only audit across the complete Pacman local package database, Lifecycle ownership registry, pending/failed/incomplete transaction history and private rollback archive store:
 
@@ -407,7 +496,7 @@ Reconciliation is intentionally narrow. It only offers a candidate when the pack
 
 Packages with version drift are not automatically repaired because the current package's origin and rollback archive may no longer match the recorded provenance. Managed packages that are absent can be cleared with the existing `lifecycle forget` command after verifying the package is intentionally removed. Pending/failed/incomplete operations must be examined with `lifecycle recover` before any reconciliation. Archive integrity errors, missing references and unsafe entries remain diagnostic blockers; audit does not prune, rewrite or restore archives.
 
-## 15. Lifecycle Snapshot and Migration Readiness
+### 15. Lifecycle Snapshot and Migration Readiness
 
 Create a Lifecycle snapshot, verify it, and run the same readiness command on the source before moving and on the destination after restoring the registry and installing the intended managed package versions:
 
@@ -436,7 +525,13 @@ Unreferenced orphan or invalid archive files are not copied into a Lifecycle bac
 
 The command is read-only: it does not install, remove, upgrade, restore, reconcile or prune anything. A missing `--backup` always produces a blocker because package/registry consistency alone is not proof that a portable snapshot exists. `READY` means only that the Lifecycle metadata/rollback layer matches the selected backup and current Pacman package versions; it is not a full OS image, user-data backup, service migration plan or guarantee that unrelated applications/configuration will work on the target. Native Pacman packages outside Lifecycle ownership are not included in the backup.
 
-## 16. Full-system Pacman Inventory and Migration Manifest
+---
+
+## Full-system migration
+
+Export a Pacman system inventory, compare the destination, resolve a reviewed package plan, then execute with explicit approval, journaling and rollback support.
+
+### 16. Full-system Pacman Inventory and Migration Manifest
 
 Export a complete, read-only inventory of the current Pacman installation. This is separate from the Lifecycle .apb backup: the system manifest describes package state and configured repository context, but does not contain package archives, application data, user files or service configuration.
 
@@ -466,7 +561,7 @@ Export checks /var/lib/pacman/db.lck before and after collection and re-reads pa
 
 No package install, removal, upgrade, reason change, repository modification or package database write occurs during export, verification or planning. This manifest is an inventory and planning input, not a complete system image or an automated migration executor.
 
-## 17. Destination Migration Comparison
+### 17. Destination Migration Comparison
 
 Copy the source system manifest to the destination machine, then run comparison on that destination. The command compares the verified source snapshot with the destination's installed Pacman packages, current sync database and effective package architectures.
 
@@ -489,7 +584,7 @@ Comparison reads the sync databases already present on the destination. It does 
 READY means the current target state has no detected missing package/architecture blockers for the inventory comparison. It is not a completed migration, a guarantee that foreign build recipes still work, a full application/service/data backup, or an automatic migration executor.
 
 
-## 18. Migration Dependency Resolution
+### 18. Migration Dependency Resolution
 
 After comparing a source manifest with the actual destination, produce a read-only dependency plan using the destination's current Pacman repositories and sync databases:
 
@@ -510,7 +605,7 @@ The command exits 0 when no blockers remain (READY) and 1 when manual or package
 Resolution uses the sync databases already present on the destination and never runs pacman -Sy. It does not download package archives, install/remove/upgrade packages, change install reasons, or rebuild foreign packages. Target inventory, sync catalogue, architecture configuration, dry-run package set and selected package metadata are rechecked after planning; a concurrent change aborts the result.
 
 
-## 19. Migration Transaction Manifest and Review
+### 19. Migration Transaction Manifest and Review
 
 Once the destination dependency resolver reports READY, create a separate transaction manifest for inspection and approval:
 
@@ -533,7 +628,7 @@ Approval is possible only for a fresh READY plan and only when the exact plan SH
 
 This phase intentionally stops before execution. It does not download packages, invoke pacman -S/-U/-R, refresh repositories, change install reasons or rebuild foreign packages. Approval is not permission for a future executor to skip its own final revalidation and execution confirmation.
 
-## 20. Approved Migration Transaction Executor
+### 20. Approved Migration Transaction Executor
 
 After Phase 19 has created and approved a transaction manifest, run a fresh preflight on the destination:
 
@@ -564,7 +659,7 @@ apt-pacman-bridge system-migration transaction recover EXECUTION_UUID
 
 The recover command is read-only: it compares actual versions/reasons with the journal and does not mutate packages or replay a transaction. Phase 21 adds a separate, explicitly confirmed rollback command for v2 journals; see the next section. Do not blindly rerun an incomplete transaction.
 
-## 21. Migration Recovery and Rollback
+### 21. Migration Recovery and Rollback
 
 Phase 21 preserves exact pre-migration package archives before a Phase 20 apply can replace an installed package version. Run preflight first:
 
@@ -596,7 +691,7 @@ Execution journals created by v0.20.0 use format v1 and remain readable. They do
 
 No live package apply or rollback was run as part of this release; apply/rollback flows are tested with Pacman fixtures. The live-host validation is read-only.
 
-## 22. Migration Snapshot Lifecycle
+### 22. Migration Snapshot Lifecycle
 
 Phase 22 adds explicit inventory, integrity audit and orphan cleanup for rollback snapshots stored below the migration execution state directory. These commands do not install, remove, download or refresh packages.
 
@@ -637,6 +732,8 @@ Retention safety rules:
 - The age threshold is based on the orphan snapshot directory modification time. Keep a separate backup for migration recovery; this lifecycle command is cleanup for abandoned, unreferenced snapshots, not backup rotation for referenced rollback archives.
 
 Audit before pruning. No live migration or rollback is initiated by any Phase 22 command.
+
+---
 
 ## Current limitations
 
