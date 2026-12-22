@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Empty, read-only Pacman database fixture for the Ubuntu unit-test matrix.
+# Arch-specific package build and ALPM integration tests run in the Arch job.
+set -eu
+
+case "${1-}" in
+  --version)
+    printf ' .--. Pacman v0.0.0-ci (read-only test fixture)\n'
+    exit 0
+    ;;
+  -Q)
+    if [[ ${2-} == "--" || -n ${2-} ]]; then
+      printf 'error: package not found in empty CI fixture\n' >&2
+      exit 1
+    fi
+    exit 0
+    ;;
+  -Ql|-Slq|-Sl|-Qg|-Qi)
+    exit 0
+    ;;
+  -Si)
+    printf 'error: package not found in empty CI fixture\n' >&2
+    exit 1
+    ;;
+  *)
+    printf 'error: CI Pacman fixture refuses unsupported command: %s\n' "$*" >&2
+    exit 2
+    ;;
+esac

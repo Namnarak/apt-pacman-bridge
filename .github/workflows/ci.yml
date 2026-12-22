@@ -16,20 +16,40 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Install system test dependencies
+      - name: Install GnuPG test dependency
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
-            gnupg \
-            pacman-package-manager \
-            makepkg \
-            libarchive-tools \
-            zstd
+          sudo apt-get install -y gnupg
       - name: Install project
         run: python -m pip install --editable .
-      - name: Run tests
-        run: python -m unittest discover -s tests -v
+      - name: Run unit tests
+        run: |
+          PATH="$GITHUB_WORKSPACE/.github/scripts:$PATH" \
+            python -m unittest discover -s tests -v
       - name: Build wheel
         run: |
           python -m pip install --upgrade pip build
           python -m build --wheel
+
+  arch-integration:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Run package-build tests in Arch Linux
+        run: |
+          docker run --rm \
+            --volume "$GITHUB_WORKSPACE:/workspace" \
+            archlinux:base-devel \
+            bash -euo pipefail -c '
+              pacman -Sy --noconfirm --needed archlinux-keyring
+              pacman -Syu --noconfirm --needed python python-pip dpkg gnupg zstd
+              useradd --create-home builder
+              chown -R builder:builder /workspace
+              su - builder -c "
+                cd /workspace &&
+                python -m venv /tmp/apt-pacman-bridge-venv &&
+                /tmp/apt-pacman-bridge-venv/bin/pip install --editable . &&
+                /tmp/apt-pacman-bridge-venv/bin/python -m unittest discover -s tests -p test_deb_archive.py -v &&
+                /tmp/apt-pacman-bridge-venv/bin/python -m unittest discover -s tests -p test_closure_integration.py -v
+              "
+            '
