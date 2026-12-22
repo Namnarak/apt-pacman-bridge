@@ -11,7 +11,11 @@ from .system_migration_executor import (
     preflight_system_migration_transaction,
     recover_system_migration_execution,
     rollback_system_migration_execution,
+    list_migration_snapshots,
+    audit_migration_snapshots,
+    prune_migration_snapshots,
     render_executor_result,
+    render_migration_snapshot_report,
 )
 from .system_migration_transaction import (
     approve_system_migration_transaction,
@@ -120,6 +124,27 @@ def _parser() -> argparse.ArgumentParser:
     rollback.add_argument("--confirm-plan-sha256", required=True, help="full execution plan SHA-256")
     rollback.add_argument("--confirm", required=True, choices=["ROLLBACK"])
     rollback.add_argument("--json", action="store_true", help="emit a machine-readable rollback report")
+    snapshots = transaction_commands.add_parser(
+        "snapshots",
+        help="list, audit and safely prune migration rollback snapshots",
+    )
+    snapshot_commands = snapshots.add_subparsers(dest="snapshot_action", required=True)
+    snapshot_list = snapshot_commands.add_parser("list", help="list referenced and orphan snapshot directories")
+    snapshot_list.add_argument("--json", action="store_true", help="emit a machine-readable snapshot inventory")
+    snapshot_audit = snapshot_commands.add_parser(
+        "audit",
+        help="verify journal-referenced archive/signature hashes, permissions and package identity",
+    )
+    snapshot_audit.add_argument("execution_id", nargs="?", help="audit one execution (default: all journals)")
+    snapshot_audit.add_argument("--json", action="store_true", help="emit a machine-readable audit report")
+    snapshot_prune = snapshot_commands.add_parser(
+        "prune",
+        help="dry-run by default; remove only old orphan snapshots not referenced by any journal",
+    )
+    snapshot_prune.add_argument("--older-than-days", type=int, default=30, help="orphan age threshold (default: 30 days)")
+    snapshot_prune.add_argument("--apply", action="store_true", help="perform deletion (otherwise report candidates only)")
+    snapshot_prune.add_argument("--confirm", choices=["PRUNE"], help="required together with --apply")
+    snapshot_prune.add_argument("--json", action="store_true", help="emit a machine-readable prune report")
     return parser
 
 
@@ -224,4 +249,20 @@ def main(argv: list[str]) -> int:
             else:
                 render_executor_result(report)
             return 0
+        if args.transaction_action == "snapshots":
+            if args.snapshot_action == "list":
+                report = list_migration_snapshots()
+            elif args.snapshot_action == "audit":
+                report = audit_migration_snapshots(args.execution_id)
+            else:
+                report = prune_migration_snapshots(
+                    older_than_days=args.older_than_days,
+                    apply=args.apply,
+                    confirm=args.confirm,
+                )
+            if args.json:
+                print(json.dumps(report, ensure_ascii=False, sort_keys=True, indent=2))
+            else:
+                render_migration_snapshot_report(report)
+            return 1 if report.get("status") in {"ISSUES", "PARTIAL"} else 0
     return 2

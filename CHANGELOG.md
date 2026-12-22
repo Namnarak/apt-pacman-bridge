@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.22.0 - Migration Snapshot Lifecycle (experimental)
+
+- Added system-migration transaction snapshots list to show journal references, orphan directories, age, size and inventory issues.
+- Added system-migration transaction snapshots audit [EXECUTION_UUID] to validate every journal-referenced archive and detached signature: SHA-256, size, private permissions, Pacman package name/version/architecture and unexpected directory contents.
+- Added system-migration transaction snapshots prune --older-than-days N; it is a dry-run by default and only removes old, unreferenced orphan directories after --apply --confirm PRUNE.
+- Pruning never deletes a snapshot referenced by any valid journal, even after rollback succeeds. Any unreadable/invalid journal blocks all pruning so unknown references are never guessed away.
+- Symlinked directories/files, non-regular entries, unexpected nested content and changed root/directory inodes are rejected. Deletion uses directory file descriptors, O_NOFOLLOW, direct regular-file unlink, fsync and directory removal.
+- Pruning does not delete execution journals, referenced archives or run automatically. Use audit before prune and retain external backups for important migrations.
+
 ## 0.21.0 - Migration Recovery and Rollback (experimental)
 
 - Added durable pre-migration archive snapshots for every package that will be replaced at a different version; apply is blocked unless the exact old archive exists in a configured Pacman CacheDir and passes Pacman's local archive preflight.

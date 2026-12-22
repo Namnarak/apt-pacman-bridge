@@ -17,6 +17,10 @@ from apt_pacman_bridge.system_migration_executor import (
     preflight_system_migration_transaction,
     recover_system_migration_execution,
     rollback_system_migration_execution,
+    list_migration_snapshots,
+    audit_migration_snapshots,
+    prune_migration_snapshots,
+    _remove_orphan_snapshot_directory,
     _journal_digest,
 )
 from apt_pacman_bridge.system_migration_transaction import (
@@ -890,6 +894,246 @@ class SystemMigrationExecutorTests(unittest.TestCase):
         with self.assertRaisesRegex(BridgeError, "[Nn]o retained pre-migration archive"):
             self._rollback_fixture(runner, applied)
         self.assertEqual(runner.installed["alpha"], "1.2-1")
+
+    def _create_applied_snapshot(self):
+        runner = PacmanExecutorRunner()
+        self._cached_archive(runner, signature=True)
+        runner.installed["alpha"] = "1.1-1"
+        runner.explicit.discard("alpha")
+        runner.dependencies.add("alpha")
+        applied = self._execute_fixture_apply(runner)
+        state_root = self.root / "state" / "apt-pacman-bridge" / "system-migrations"
+        journal = json.loads(Path(applied["journal"]).read_text())
+        snapshot = journal["packages"][0]["rollback_snapshot"]
+        return runner, applied, journal, state_root, snapshot
+
+    def _create_orphan_snapshot(self, *, age_days=10, symlink_file=False):
+        snapshots_root = self.root / "state" / "apt-pacman-bridge" / "system-migrations" / "snapshots"
+        snapshots_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        execution_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        directory = snapshots_root / execution_id
+        directory.mkdir(mode=0o700, exist_ok=True)
+        payload = directory / "orphan.pkg.tar.zst"
+        if symlink_file:
+            external = self.root / "outside-orphan-data"
+            external.write_bytes(b"must remain untouched")
+            payload.symlink_to(external)
+        else:
+            payload.write_bytes(b"orphan snapshot payload")
+            os.chmod(payload, 0o600)
+        old = datetime.now(timezone.utc).timestamp() - age_days * 86400
+        os.utime(directory, (old, old))
+        return execution_id, directory, payload
+
+    def test_snapshot_list_marks_journal_referenced_archive(self):
+        _, applied, _, _, snapshot = self._create_applied_snapshot()
+        report = list_migration_snapshots()
+        self.assertEqual(report["status"], "OK")
+        self.assertEqual(report["journal_count"], 1)
+        self.assertEqual(report["referenced_directory_count"], 1)
+        self.assertEqual(report["orphan_directory_count"], 0)
+        entry = report["snapshots"][0]
+        self.assertEqual(entry["execution_id"], applied["execution_id"])
+        self.assertEqual(entry["state"], "referenced")
+        self.assertEqual(entry["references"][0]["path"], snapshot["path"])
+        self.assertTrue(report["read_only"])
+
+    def test_snapshot_audit_verifies_archive_signature_and_architecture(self):
+        runner, applied, _, _, snapshot = self._create_applied_snapshot()
+        report = audit_migration_snapshots(applied["execution_id"], runner=runner)
+        self.assertEqual(report["status"], "PASS")
+        self.assertEqual(report["snapshot_count"], 1)
+        self.assertEqual(report["passed"], 1)
+        self.assertEqual(report["failed"], 0)
+        self.assertTrue(report["snapshots"][0]["signature_present"])
+        self.assertEqual(report["snapshots"][0]["architecture"], "x86_64")
+        self.assertTrue(report["read_only"])
+
+    def test_snapshot_audit_detects_archive_hash_tampering(self):
+        runner, applied, _, state_root, snapshot = self._create_applied_snapshot()
+        archive = state_root / snapshot["path"]
+        archive.write_bytes(b"tampered archive")
+        report = audit_migration_snapshots(applied["execution_id"], runner=runner)
+        self.assertEqual(report["status"], "ISSUES")
+        self.assertEqual(report["failed"], 1)
+        self.assertIn("SHA-256/size changed", report["snapshots"][0]["error"])
+
+    def test_snapshot_audit_detects_signature_tampering(self):
+        runner, applied, _, state_root, snapshot = self._create_applied_snapshot()
+        signature = state_root / snapshot["signature_path"]
+        signature.write_bytes(b"tampered signature")
+        report = audit_migration_snapshots(applied["execution_id"], runner=runner)
+        self.assertEqual(report["status"], "ISSUES")
+        self.assertIn("signature is missing, exposed or changed", report["snapshots"][0]["error"])
+
+    def test_snapshot_audit_all_journals_and_legacy_no_snapshot_journal(self):
+        report = audit_migration_snapshots(runner=PacmanExecutorRunner())
+        self.assertEqual(report["status"], "PASS")
+        self.assertEqual(report["journal_count"], 0)
+        self.assertEqual(report["snapshot_count"], 0)
+
+    def test_snapshot_audit_all_discovers_referenced_archives(self):
+        runner, applied, _, _, _ = self._create_applied_snapshot()
+        report = audit_migration_snapshots(runner=runner)
+        self.assertEqual(report["status"], "PASS")
+        self.assertEqual(report["journal_count"], 1)
+        self.assertEqual(report["snapshot_count"], 1)
+        self.assertEqual(report["snapshots"][0]["execution_id"], applied["execution_id"])
+
+    def test_snapshot_audit_rejects_unknown_execution_id(self):
+        with self.assertRaisesRegex(BridgeError, "not found or invalid"):
+            audit_migration_snapshots("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+
+    def test_snapshot_prune_defaults_to_dry_run_for_old_orphan(self):
+        execution_id, directory, payload = self._create_orphan_snapshot(age_days=15)
+        report = prune_migration_snapshots(older_than_days=7)
+        self.assertEqual(report["status"], "DRY_RUN")
+        self.assertEqual(report["candidate_count"], 1)
+        self.assertEqual(report["candidates"][0]["execution_id"], execution_id)
+        self.assertTrue(directory.is_dir())
+        self.assertTrue(payload.is_file())
+        self.assertFalse(report["referenced_snapshots_deleted"])
+
+    def test_snapshot_prune_requires_explicit_confirmation(self):
+        self._create_orphan_snapshot()
+        with self.assertRaisesRegex(BridgeError, "exact confirmation PRUNE"):
+            prune_migration_snapshots(older_than_days=7, apply=True)
+        with self.assertRaisesRegex(BridgeError, "Do not provide --confirm"):
+            prune_migration_snapshots(older_than_days=7, confirm="PRUNE")
+
+    def test_snapshot_prune_deletes_only_old_unreferenced_directory(self):
+        execution_id, directory, payload = self._create_orphan_snapshot(age_days=15)
+        report = prune_migration_snapshots(
+            older_than_days=7,
+            apply=True,
+            confirm="PRUNE",
+        )
+        self.assertEqual(report["status"], "PRUNED")
+        self.assertEqual(report["candidate_count"], 1)
+        self.assertEqual(report["removed"][0]["execution_id"], execution_id)
+        self.assertGreater(report["bytes_removed"], 0)
+        self.assertFalse(directory.exists())
+        self.assertFalse(payload.exists())
+
+    def test_snapshot_prune_never_deletes_journal_referenced_directory(self):
+        _, applied, _, state_root, snapshot = self._create_applied_snapshot()
+        directory = state_root / "snapshots" / applied["execution_id"]
+        old = datetime.now(timezone.utc).timestamp() - 365 * 86400
+        os.utime(directory, (old, old))
+        report = prune_migration_snapshots(
+            older_than_days=1,
+            apply=True,
+            confirm="PRUNE",
+        )
+        self.assertEqual(report["status"], "NOOP")
+        self.assertEqual(report["candidate_count"], 0)
+        self.assertTrue(directory.is_dir())
+        self.assertTrue((state_root / snapshot["path"]).is_file())
+        self.assertTrue(any(item["execution_id"] == applied["execution_id"] for item in report["skipped"]))
+        self.assertFalse(report["referenced_snapshots_deleted"])
+
+    def test_snapshot_prune_retains_recent_orphan(self):
+        execution_id, directory, payload = self._create_orphan_snapshot(age_days=2)
+        report = prune_migration_snapshots(older_than_days=7, apply=True, confirm="PRUNE")
+        self.assertEqual(report["status"], "NOOP")
+        self.assertEqual(report["candidate_count"], 0)
+        self.assertTrue(directory.is_dir())
+        self.assertTrue(payload.is_file())
+        self.assertTrue(any(item["execution_id"] == execution_id for item in report["skipped"]))
+
+    def test_snapshot_prune_blocks_when_any_journal_is_unreadable(self):
+        self._create_orphan_snapshot(age_days=20)
+        journals_root = self.root / "state" / "apt-pacman-bridge" / "system-migrations"
+        (journals_root / "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb.json").write_text("{broken")
+        with self.assertRaisesRegex(BridgeError, "journals are unreadable"):
+            prune_migration_snapshots(older_than_days=7, apply=True, confirm="PRUNE")
+        self.assertTrue((journals_root / "snapshots" / "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa").is_dir())
+
+    def test_snapshot_prune_skips_symlinked_orphan_entries(self):
+        execution_id, directory, payload = self._create_orphan_snapshot(age_days=20, symlink_file=True)
+        report = prune_migration_snapshots(older_than_days=7, apply=True, confirm="PRUNE")
+        self.assertEqual(report["candidate_count"], 0)
+        self.assertTrue(directory.is_dir())
+        self.assertTrue(payload.is_symlink())
+        self.assertEqual((self.root / "outside-orphan-data").read_bytes(), b"must remain untouched")
+        self.assertTrue(any(item["execution_id"] == execution_id for item in report["skipped"]))
+
+    def test_snapshot_audit_detects_archive_permission_change(self):
+        runner, applied, _, state_root, snapshot = self._create_applied_snapshot()
+        archive = state_root / snapshot["path"]
+        archive.chmod(0o644)
+        report = audit_migration_snapshots(applied["execution_id"], runner=runner)
+        self.assertEqual(report["status"], "ISSUES")
+        self.assertEqual(report["failed"], 1)
+        self.assertIn("permissions changed", report["snapshots"][0]["error"])
+
+    def test_snapshot_audit_detects_missing_archive_directory(self):
+        runner, applied, _, state_root, _ = self._create_applied_snapshot()
+        import shutil
+        shutil.rmtree(state_root / "snapshots" / applied["execution_id"])
+        report = audit_migration_snapshots(applied["execution_id"], runner=runner)
+        self.assertEqual(report["status"], "ISSUES")
+        self.assertEqual(report["failed"], 1)
+
+    def test_snapshot_audit_detects_unreferenced_file_inside_referenced_directory(self):
+        runner, applied, _, state_root, _ = self._create_applied_snapshot()
+        directory = state_root / "snapshots" / applied["execution_id"]
+        extra = directory / "unknown.tmp"
+        extra.write_bytes(b"unexpected")
+        extra.chmod(0o600)
+        report = audit_migration_snapshots(applied["execution_id"], runner=runner)
+        self.assertEqual(report["status"], "ISSUES")
+        self.assertTrue(any("unreferenced file" in item["error"] for item in report["issues"]))
+
+    def test_snapshot_prune_blocks_when_journal_permissions_are_not_private(self):
+        _, applied, _, state_root, _ = self._create_applied_snapshot()
+        execution_dir = self._create_orphan_snapshot(age_days=15)[1]
+        journal_path = Path(state_root / f"{applied['execution_id']}.json")
+        journal_path.chmod(0o644)
+        with self.assertRaisesRegex(BridgeError, "unreadable"):
+            prune_migration_snapshots(older_than_days=7, apply=True, confirm="PRUNE")
+        self.assertTrue(execution_dir.is_dir())
+
+    def test_snapshot_prune_refuses_directory_mtime_change_after_inventory(self):
+        execution_id, directory, payload = self._create_orphan_snapshot(age_days=15)
+        snapshots_root = directory.parent
+        root_stat = snapshots_root.stat()
+        directory_stat = directory.stat()
+        changed_mtime = directory_stat.st_mtime_ns + 1_000_000_000
+        os.utime(directory, ns=(directory_stat.st_atime_ns, changed_mtime))
+        with self.assertRaisesRegex(BridgeError, "changed after prune preflight"):
+            _remove_orphan_snapshot_directory(
+                snapshots_root,
+                execution_id,
+                older_than_timestamp=datetime.now(timezone.utc).timestamp(),
+                expected_root_identity=(root_stat.st_dev, root_stat.st_ino),
+                expected_directory_identity=(directory_stat.st_dev, directory_stat.st_ino),
+                expected_directory_mtime_ns=directory_stat.st_mtime_ns,
+            )
+        self.assertTrue(directory.is_dir())
+        self.assertTrue(payload.is_file())
+
+    def test_snapshot_prune_refuses_directory_replacement_after_inventory(self):
+        execution_id, directory, payload = self._create_orphan_snapshot(age_days=15)
+        snapshots_root = directory.parent
+        root_stat = snapshots_root.stat()
+        directory_stat = directory.stat()
+        with self.assertRaisesRegex(BridgeError, "changed after prune preflight"):
+            _remove_orphan_snapshot_directory(
+                snapshots_root,
+                execution_id,
+                older_than_timestamp=datetime.now(timezone.utc).timestamp(),
+                expected_root_identity=(root_stat.st_dev, root_stat.st_ino),
+                expected_directory_identity=(directory_stat.st_dev, directory_stat.st_ino + 1),
+                expected_directory_mtime_ns=directory_stat.st_mtime_ns,
+            )
+        self.assertTrue(directory.is_dir())
+        self.assertTrue(payload.is_file())
+
+    def test_snapshot_prune_rejects_invalid_retention(self):
+        for value in (0, -1, True, 36501, "7"):
+            with self.subTest(value=value), self.assertRaises(BridgeError):
+                prune_migration_snapshots(older_than_days=value)
 
     def test_rollback_cannot_run_twice(self):
         runner = PacmanExecutorRunner()

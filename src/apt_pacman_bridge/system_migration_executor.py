@@ -1000,6 +1000,439 @@ def _read_journal(transaction_id: str) -> tuple[Path, dict]:
     return path, journal
 
 
+def _load_execution_journals() -> tuple[dict[str, dict], list[dict]]:
+    """Load every canonical execution journal; malformed files remain prune blockers."""
+    root = _executor_root()
+    journals: dict[str, dict] = {}
+    errors: list[dict] = []
+    for entry in sorted(root.iterdir(), key=lambda item: item.name):
+        if not entry.name.endswith(".json"):
+            continue
+        transaction_id = entry.name[:-5]
+        if not _ID_RE.fullmatch(transaction_id):
+            errors.append({
+                "path": entry.name,
+                "error": "journal filename is not a canonical execution UUID",
+            })
+            continue
+        try:
+            if entry.is_symlink() or not entry.is_file():
+                raise BridgeError("journal path is not a regular non-symlink file")
+            if stat.S_IMODE(entry.stat().st_mode) != 0o600:
+                raise BridgeError("journal permissions must remain private (mode 0600)")
+            _, journal = _read_journal(transaction_id)
+            journals[transaction_id] = journal
+        except (BridgeError, OSError) as exc:
+            errors.append({"path": entry.name, "error": str(exc)[:1000]})
+    return journals, errors
+
+
+def _snapshot_references(journals: dict[str, dict]) -> dict[str, list[dict]]:
+    references: dict[str, list[dict]] = {}
+    for execution_id, journal in journals.items():
+        for item in journal["packages"]:
+            snapshot = item.get("rollback_snapshot")
+            if snapshot is None:
+                continue
+            directory_id = snapshot["path"].split("/", 2)[1]
+            references.setdefault(directory_id, []).append({
+                "execution_id": execution_id,
+                "package": item["name"],
+                "version": snapshot["version"],
+                "architecture": snapshot["architecture"],
+                "path": snapshot["path"],
+                "signature_path": snapshot["signature_path"],
+                "journal_status": journal["status"],
+                "rollback_status": (
+                    (journal.get("rollback") or {}).get("status")
+                    if journal.get("format_version") == 2
+                    else None
+                ),
+            })
+    return references
+
+
+def _snapshot_root() -> Path:
+    root = _executor_root()
+    snapshots = root / "snapshots"
+    if snapshots.is_symlink():
+        raise BridgeError("Refusing symlinked migration snapshot root.")
+    if snapshots.exists() and not snapshots.is_dir():
+        raise BridgeError("Migration snapshot root is not a directory.")
+    if snapshots.exists() and stat.S_IMODE(snapshots.stat().st_mode) & 0o077:
+        raise BridgeError("Migration snapshot root must remain private (mode 0700).")
+    return snapshots
+
+
+def _snapshot_directory_inventory(snapshots_root: Path) -> tuple[list[dict], list[dict]]:
+    entries: list[dict] = []
+    issues: list[dict] = []
+    if not snapshots_root.exists():
+        return entries, issues
+    now = datetime.now(timezone.utc).timestamp()
+    for directory in sorted(snapshots_root.iterdir(), key=lambda item: item.name):
+        record = {
+            "execution_id": directory.name,
+            "path": f"snapshots/{directory.name}",
+            "size_bytes": 0,
+            "age_days": None,
+            "modified_at": None,
+            "directory_device": None,
+            "directory_inode": None,
+            "directory_mtime_ns": None,
+            "safe_to_prune": False,
+        }
+        try:
+            directory_stat = directory.lstat()
+            record["modified_at"] = datetime.fromtimestamp(
+                directory_stat.st_mtime, timezone.utc
+            ).isoformat(timespec="seconds")
+            record["directory_device"] = directory_stat.st_dev
+            record["directory_inode"] = directory_stat.st_ino
+            record["directory_mtime_ns"] = directory_stat.st_mtime_ns
+            record["age_days"] = round(max(0.0, now - directory_stat.st_mtime) / 86400, 3)
+            if not _ID_RE.fullmatch(directory.name):
+                raise BridgeError("snapshot directory name is not a canonical execution UUID")
+            if not stat.S_ISDIR(directory_stat.st_mode) or stat.S_ISLNK(directory_stat.st_mode):
+                raise BridgeError("snapshot entry is not a regular directory")
+            directory_mode = stat.S_IMODE(directory_stat.st_mode)
+            if directory_mode & 0o077 or directory_mode & 0o700 != 0o700:
+                raise BridgeError("snapshot directory permissions must be private and owner-accessible (mode 0700)")
+            safe = True
+            for child in directory.iterdir():
+                child_stat = child.lstat()
+                if not stat.S_ISREG(child_stat.st_mode) or stat.S_ISLNK(child_stat.st_mode):
+                    safe = False
+                    raise BridgeError(f"unexpected non-regular snapshot entry: {child.name}")
+                record["size_bytes"] += child_stat.st_size
+            record["safe_to_prune"] = safe
+        except (BridgeError, OSError) as exc:
+            record["issue"] = str(exc)[:1000]
+            issues.append({"path": record["path"], "error": record["issue"]})
+        entries.append(record)
+    return entries, issues
+
+
+def list_migration_snapshots() -> dict:
+    """List retained and orphan snapshot directories without reading archive payloads."""
+    with _executor_lock():
+        journals, journal_errors = _load_execution_journals()
+        references = _snapshot_references(journals)
+        snapshots_root = _snapshot_root()
+        directories, directory_issues = _snapshot_directory_inventory(snapshots_root)
+        known = {item["execution_id"] for item in directories}
+        missing = sorted(set(references) - known)
+        snapshots = []
+        for item in directories:
+            execution_id = item["execution_id"]
+            refs = references.get(execution_id, [])
+            snapshots.append({
+                **item,
+                "state": (
+                    "referenced" if refs
+                    else "orphan" if item["safe_to_prune"]
+                    else "unsafe"
+                ),
+                "reference_count": len(refs),
+                "references": refs,
+            })
+        issues = [
+            *({"path": item["path"], "error": item["error"]} for item in journal_errors),
+            *directory_issues,
+            *({"path": f"snapshots/{item}", "error": "journal references a missing snapshot directory"} for item in missing),
+        ]
+        return {
+            "status": "ISSUES" if issues else "OK",
+            "journal_count": len(journals),
+            "journal_errors": journal_errors,
+            "snapshot_directory_count": len(snapshots),
+            "referenced_directory_count": sum(item["state"] == "referenced" for item in snapshots),
+            "orphan_directory_count": sum(item["state"] == "orphan" for item in snapshots),
+            "snapshots": snapshots,
+            "issues": issues,
+            "read_only": True,
+        }
+
+
+def audit_migration_snapshots(
+    execution_id: str | None = None,
+    *,
+    runner: Callable = subprocess.run,
+) -> dict:
+    """Verify every journal-referenced archive, signature, identity, hash and permission."""
+    if execution_id is not None and (
+        not isinstance(execution_id, str) or not _ID_RE.fullmatch(execution_id)
+    ):
+        raise BridgeError("Snapshot audit execution ID must be a canonical UUID.")
+
+    with _executor_lock():
+        journals, journal_errors = _load_execution_journals()
+        if execution_id is not None and execution_id not in journals:
+            raise BridgeError(f"Migration execution journal not found or invalid: {execution_id}")
+        references = _snapshot_references(journals)
+        selected = (
+            {execution_id: journals[execution_id]}
+            if execution_id is not None
+            else journals
+        )
+        snapshots_root = _snapshot_root()
+        directory_entries, directory_issues = _snapshot_directory_inventory(snapshots_root)
+        directory_map = {item["execution_id"]: item for item in directory_entries}
+        results: list[dict] = []
+        issues: list[dict] = [
+            *({"path": item["path"], "error": item["error"]} for item in journal_errors),
+            *directory_issues,
+        ]
+        audited_ids = set()
+        for current_id, journal in sorted(selected.items()):
+            for package in journal["packages"]:
+                snapshot = package.get("rollback_snapshot")
+                if snapshot is None:
+                    continue
+                audited_ids.add(current_id)
+                record = {
+                    "execution_id": current_id,
+                    "package": package["name"],
+                    "version": snapshot["version"],
+                    "architecture": snapshot["architecture"],
+                    "path": snapshot["path"],
+                    "sha256": snapshot["sha256"],
+                    "signature_present": snapshot["signature_path"] is not None,
+                    "status": "OK",
+                }
+                try:
+                    resolved = _resolve_snapshot_archive(
+                        current_id,
+                        package["name"],
+                        snapshot,
+                        runner=runner,
+                    )
+                    name, version, architecture = _archive_details(resolved, runner=runner)
+                    if (
+                        name != package["name"]
+                        or version != snapshot["version"]
+                        or architecture != snapshot["architecture"]
+                    ):
+                        raise BridgeError("snapshot package identity does not match its journal")
+                    if snapshot["signature_path"] is not None and snapshot["signature_sha256"] is None:
+                        raise BridgeError("snapshot signature is missing its SHA-256 reference")
+                    record["size_bytes"] = resolved.stat().st_size
+                    record["status"] = "PASS"
+                except (BridgeError, OSError) as exc:
+                    record["status"] = "FAIL"
+                    record["error"] = str(exc)[:1000]
+                    issues.append({
+                        "execution_id": current_id,
+                        "package": package["name"],
+                        "path": snapshot["path"],
+                        "error": record["error"],
+                    })
+                results.append(record)
+
+        # A referenced execution directory may contain only files named by
+        # its journals. Leftover temporaries and unknown entries are audited.
+        for current_id in audited_ids:
+            directory = directory_map.get(current_id)
+            if directory is None:
+                continue
+            expected = set()
+            for reference in references.get(current_id, []):
+                expected.add(reference["path"].rsplit("/", 1)[-1])
+                if reference["signature_path"] is not None:
+                    expected.add(reference["signature_path"].rsplit("/", 1)[-1])
+            directory_path = snapshots_root / current_id
+            try:
+                actual = {child.name for child in directory_path.iterdir()}
+                for unexpected in sorted(actual - expected):
+                    issues.append({
+                        "execution_id": current_id,
+                        "path": f"snapshots/{current_id}/{unexpected}",
+                        "error": "unreferenced file exists inside a referenced snapshot directory",
+                    })
+            except OSError as exc:
+                issues.append({
+                    "execution_id": current_id,
+                    "path": f"snapshots/{current_id}",
+                    "error": str(exc)[:1000],
+                })
+        return {
+            "status": "PASS" if not issues else "ISSUES",
+            "execution_id": execution_id,
+            "journal_count": len(selected),
+            "snapshot_count": len(results),
+            "passed": sum(item["status"] == "PASS" for item in results),
+            "failed": sum(item["status"] == "FAIL" for item in results),
+            "snapshots": results,
+            "issues": issues,
+            "read_only": True,
+        }
+
+
+def _remove_orphan_snapshot_directory(
+    snapshots_root: Path,
+    execution_id: str,
+    *,
+    older_than_timestamp: float,
+    expected_root_identity: tuple[int, int],
+    expected_directory_identity: tuple[int, int],
+    expected_directory_mtime_ns: int,
+) -> int:
+    """Delete only direct regular files in one old, unreferenced UUID directory."""
+    if not isinstance(execution_id, str) or not _ID_RE.fullmatch(execution_id):
+        raise BridgeError("Refusing to prune a non-canonical snapshot directory name.")
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        root_fd = os.open(snapshots_root, flags)
+    except OSError as exc:
+        raise BridgeError(f"Cannot safely open migration snapshot root: {exc}") from exc
+    removed_bytes = 0
+    try:
+        root_stat = os.fstat(root_fd)
+        if (
+            not stat.S_ISDIR(root_stat.st_mode)
+            or stat.S_IMODE(root_stat.st_mode) & 0o077
+            or stat.S_IMODE(root_stat.st_mode) & 0o700 != 0o700
+            or (root_stat.st_dev, root_stat.st_ino) != expected_root_identity
+        ):
+            raise BridgeError("Migration snapshot root changed or is not private.")
+        directory_fd = os.open(execution_id, flags, dir_fd=root_fd)
+        try:
+            directory_stat = os.fstat(directory_fd)
+            if (
+                not stat.S_ISDIR(directory_stat.st_mode)
+                or stat.S_IMODE(directory_stat.st_mode) & 0o077
+                or stat.S_IMODE(directory_stat.st_mode) & 0o700 != 0o700
+                or directory_stat.st_mtime > older_than_timestamp
+                or directory_stat.st_mtime_ns != expected_directory_mtime_ns
+                or (directory_stat.st_dev, directory_stat.st_ino) != expected_directory_identity
+            ):
+                raise BridgeError("Orphan snapshot directory changed after prune preflight.")
+            for filename in sorted(os.listdir(directory_fd)):
+                if filename in {"", ".", ".."} or "/" in filename:
+                    raise BridgeError("Unsafe filename found in orphan snapshot directory.")
+                file_stat = os.stat(filename, dir_fd=directory_fd, follow_symlinks=False)
+                if not stat.S_ISREG(file_stat.st_mode):
+                    raise BridgeError(f"Refusing non-regular orphan snapshot entry: {filename}")
+                current_stat = os.stat(filename, dir_fd=directory_fd, follow_symlinks=False)
+                if (current_stat.st_dev, current_stat.st_ino) != (file_stat.st_dev, file_stat.st_ino):
+                    raise BridgeError(f"Orphan snapshot entry changed during prune: {filename}")
+                os.unlink(filename, dir_fd=directory_fd)
+                removed_bytes += file_stat.st_size
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+        os.rmdir(execution_id, dir_fd=root_fd)
+        os.fsync(root_fd)
+    except OSError as exc:
+        raise BridgeError(f"Could not safely prune orphan snapshot {execution_id}: {exc}") from exc
+    finally:
+        os.close(root_fd)
+    return removed_bytes
+
+
+def prune_migration_snapshots(
+    *,
+    older_than_days: int = 30,
+    apply: bool = False,
+    confirm: str | None = None,
+) -> dict:
+    """Dry-run by default; delete only old orphan directories, never journal-referenced snapshots."""
+    if type(older_than_days) is not int or not 1 <= older_than_days <= 36500:
+        raise BridgeError("Snapshot retention must be an integer from 1 through 36500 days.")
+    if apply and confirm != "PRUNE":
+        raise BridgeError("Snapshot pruning requires --apply and the exact confirmation PRUNE.")
+    if not apply and confirm is not None:
+        raise BridgeError("Do not provide --confirm unless --apply is specified.")
+
+    with _executor_lock():
+        journals, journal_errors = _load_execution_journals()
+        if journal_errors:
+            raise BridgeError(
+                "Snapshot pruning is blocked because one or more execution journals are unreadable: "
+                + "; ".join(item["path"] for item in journal_errors)
+            )
+        references = _snapshot_references(journals)
+        snapshots_root = _snapshot_root()
+        directories, directory_issues = _snapshot_directory_inventory(snapshots_root)
+        now = datetime.now(timezone.utc).timestamp()
+        cutoff = now - older_than_days * 86400
+        snapshots_root_stat = snapshots_root.stat() if snapshots_root.exists() else None
+        root_identity = (
+            (snapshots_root_stat.st_dev, snapshots_root_stat.st_ino)
+            if snapshots_root_stat is not None
+            else None
+        )
+        candidates = []
+        skipped = []
+        for item in directories:
+            if item["execution_id"] in references:
+                skipped.append({
+                    "execution_id": item["execution_id"],
+                    "reason": "referenced by an execution journal; retained regardless of age or rollback status",
+                })
+            elif not item["safe_to_prune"]:
+                skipped.append({
+                    "execution_id": item["execution_id"],
+                    "reason": item.get("issue", "snapshot directory is unsafe"),
+                })
+            elif item["age_days"] is None or item["age_days"] < older_than_days:
+                skipped.append({
+                    "execution_id": item["execution_id"],
+                    "reason": f"younger than {older_than_days}-day retention threshold",
+                })
+            else:
+                candidates.append(item)
+
+        removed = []
+        prune_errors = []
+        if apply:
+            for item in candidates:
+                try:
+                    if root_identity is None:
+                        raise BridgeError("Migration snapshot root disappeared after prune preflight.")
+                    bytes_removed = _remove_orphan_snapshot_directory(
+                        snapshots_root,
+                        item["execution_id"],
+                        older_than_timestamp=cutoff,
+                        expected_root_identity=root_identity,
+                        expected_directory_identity=(
+                            item["directory_device"],
+                            item["directory_inode"],
+                        ),
+                        expected_directory_mtime_ns=item["directory_mtime_ns"],
+                    )
+                    removed.append({
+                        "execution_id": item["execution_id"],
+                        "size_bytes": bytes_removed,
+                    })
+                except BridgeError as exc:
+                    prune_errors.append({
+                        "execution_id": item["execution_id"],
+                        "error": str(exc)[:1000],
+                    })
+        return {
+            "status": (
+                "PARTIAL" if apply and (prune_errors or directory_issues)
+                else "PRUNED" if apply and removed
+                else "NOOP" if apply
+                else "DRY_RUN"
+            ),
+            "older_than_days": older_than_days,
+            "apply": apply,
+            "journals_scanned": len(journals),
+            "journal_errors": journal_errors,
+            "candidate_count": len(candidates),
+            "candidate_bytes": sum(item["size_bytes"] for item in candidates),
+            "candidates": candidates,
+            "removed": removed,
+            "bytes_removed": sum(item["size_bytes"] for item in removed),
+            "skipped": skipped,
+            "directory_issues": directory_issues,
+            "prune_errors": prune_errors,
+            "referenced_snapshots_deleted": False,
+        }
+
+
 def recover_system_migration_execution(
     transaction_id: str,
     *,
@@ -1713,6 +2146,46 @@ def rollback_system_migration_execution(
             "journal": str(journal_path),
         }
 
+
+
+def render_migration_snapshot_report(report: dict) -> None:
+    print("Migration Snapshot Lifecycle")
+    for key in (
+        "status",
+        "execution_id",
+        "journal_count",
+        "snapshot_directory_count",
+        "referenced_directory_count",
+        "orphan_directory_count",
+        "snapshot_count",
+        "passed",
+        "failed",
+        "older_than_days",
+        "apply",
+        "candidate_count",
+        "candidate_bytes",
+        "bytes_removed",
+        "referenced_snapshots_deleted",
+        "read_only",
+    ):
+        if key in report:
+            print(f"{key}: {report[key]}")
+    for item in report.get("snapshots", []):
+        print(
+            f"- {item.get('execution_id')} {item.get('package', '')} "
+            f"{item.get('version', '')} {item.get('state', item.get('status', ''))} "
+            f"{item.get('size_bytes', 0)} bytes"
+        )
+    for item in report.get("candidates", []):
+        print(f"- prune candidate: {item['execution_id']} ({item['size_bytes']} bytes)")
+    for item in report.get("removed", []):
+        print(f"- pruned: {item['execution_id']} ({item['size_bytes']} bytes)")
+    for item in report.get("skipped", []):
+        print(f"- retained: {item['execution_id']} ({item['reason']})")
+    for item in report.get("issues", []):
+        print(f"- issue: {item.get('path', item.get('execution_id', 'snapshot'))}: {item['error']}")
+    for item in report.get("prune_errors", []):
+        print(f"- prune error: {item['execution_id']}: {item['error']}")
 
 
 def render_executor_result(report: dict) -> None:

@@ -218,5 +218,54 @@ class SystemMigrationCliTests(unittest.TestCase):
         )
         render.assert_called_once_with(report)
 
+    def test_transaction_snapshots_list_routes_and_renders(self):
+        report = {"status": "OK", "snapshot_directory_count": 2}
+        with patch("apt_pacman_bridge.system_migration_cli.list_migration_snapshots", return_value=report) as list_snapshots, \
+             patch("apt_pacman_bridge.system_migration_cli.render_migration_snapshot_report") as render:
+            self.assertEqual(system_migration_cli.main([
+                "transaction", "snapshots", "list",
+            ]), 0)
+        list_snapshots.assert_called_once_with()
+        render.assert_called_once_with(report)
+
+    def test_transaction_snapshots_audit_routes_optional_execution_id(self):
+        report = {"status": "PASS", "snapshot_count": 1}
+        with patch("apt_pacman_bridge.system_migration_cli.audit_migration_snapshots", return_value=report) as audit, \
+             patch("builtins.print") as output:
+            self.assertEqual(system_migration_cli.main([
+                "transaction", "snapshots", "audit",
+                "12345678-1234-1234-1234-123456789abc", "--json",
+            ]), 0)
+        audit.assert_called_once_with("12345678-1234-1234-1234-123456789abc")
+        output.assert_called_once()
+
+    def test_transaction_snapshots_prune_defaults_to_dry_run(self):
+        report = {"status": "DRY_RUN", "candidate_count": 2}
+        with patch("apt_pacman_bridge.system_migration_cli.prune_migration_snapshots", return_value=report) as prune, \
+             patch("apt_pacman_bridge.system_migration_cli.render_migration_snapshot_report") as render:
+            self.assertEqual(system_migration_cli.main([
+                "transaction", "snapshots", "prune", "--older-than-days", "45",
+            ]), 0)
+        prune.assert_called_once_with(older_than_days=45, apply=False, confirm=None)
+        render.assert_called_once_with(report)
+
+    def test_transaction_snapshots_prune_routes_explicit_apply_confirmation(self):
+        report = {"status": "PRUNED", "candidate_count": 1}
+        with patch("apt_pacman_bridge.system_migration_cli.prune_migration_snapshots", return_value=report) as prune, \
+             patch("builtins.print") as output:
+            self.assertEqual(system_migration_cli.main([
+                "transaction", "snapshots", "prune", "--older-than-days", "7",
+                "--apply", "--confirm", "PRUNE", "--json",
+            ]), 0)
+        prune.assert_called_once_with(older_than_days=7, apply=True, confirm="PRUNE")
+        output.assert_called_once()
+
+    def test_transaction_snapshots_returns_nonzero_for_audit_issues(self):
+        report = {"status": "ISSUES", "failed": 1}
+        with patch("apt_pacman_bridge.system_migration_cli.audit_migration_snapshots", return_value=report), \
+             patch("apt_pacman_bridge.system_migration_cli.render_migration_snapshot_report"):
+            self.assertEqual(system_migration_cli.main(["transaction", "snapshots", "audit"]), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

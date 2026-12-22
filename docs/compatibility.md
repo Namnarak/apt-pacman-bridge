@@ -1,4 +1,4 @@
-# Compatibility Matrix (0.21.0)
+# Compatibility Matrix (0.22.0)
 
 | Operation | Current behavior | Status |
 |---|---|---|
@@ -37,6 +37,7 @@
 | Multi-package install | Resolves each requested root plus recursive APT dependencies; max 64 APT-derived packages, one combined Pacman transaction | Pinning, virtual Provides and staged conflicts are implemented as a documented subset; live install intentionally not run |
 | Upgrade planner/executor | Plans and optionally executes upgrades only for Bridge-managed Debian identities; displays candidate origins, dependency additions, holds, drift and downgrade blockers | `--plan-only` is read-only; `--apply` requires `UPGRADE` confirmation or explicit `--yes`, snapshots previous archives, then runs one combined Pacman transaction and records Lifecycle `upgrade`; not a replacement for system `apt upgrade` or Pacman system upgrade |
 | Debian lifecycle scripts, conffiles, triggers and multiarch | Not implemented | Policy required |
+| system-migration transaction snapshots list/audit/prune | Inventories journal references and orphans; audits archive/signature hashes, size, permissions and Pacman identity; prune is dry-run by default and removes only old orphan directories after explicit confirmation | Unit-tested for v1/v2 journals, referenced retention, corrupt-journal global block, hash/signature tampering, architecture/permissions, orphan age, dry-run, explicit prune, symlinks, unsafe contents and inode replacement race |
 | Generic Lifecycle auto-rollback across unrelated package operations | Not implemented; the Phase 21 rollback is scoped to approved system-migration execution journals only | Not implemented |
 
 Do not interpret delegated commands as native APT behavior. Debian and pacman have different package models and transaction semantics.

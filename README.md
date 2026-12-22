@@ -596,6 +596,48 @@ Execution journals created by v0.20.0 use format v1 and remain readable. They do
 
 No live package apply or rollback was run as part of this release; apply/rollback flows are tested with Pacman fixtures. The live-host validation is read-only.
 
+## 22. Migration Snapshot Lifecycle
+
+Phase 22 adds explicit inventory, integrity audit and orphan cleanup for rollback snapshots stored below the migration execution state directory. These commands do not install, remove, download or refresh packages.
+
+List the execution directories and show which ones are still referenced by a valid journal:
+
+~~~bash
+apt-pacman-bridge system-migration transaction snapshots list --json
+~~~
+
+Audit all journal-referenced archives and signatures, or one execution UUID:
+
+~~~bash
+apt-pacman-bridge system-migration transaction snapshots audit
+apt-pacman-bridge system-migration transaction snapshots audit EXECUTION_UUID
+~~~
+
+The audit checks the journal integrity hash, snapshot path confinement, file/directory permissions, archive SHA-256 and size, Pacman package name/version/architecture, detached signature hash when recorded, and unexpected files inside referenced snapshot directories. It uses Pacman's read-only local archive metadata query; it does not change the package database.
+
+Prune first runs in dry-run mode and reports only directories older than the retention threshold that are not referenced by any valid execution journal:
+
+~~~bash
+apt-pacman-bridge system-migration transaction snapshots prune --older-than-days 30
+~~~
+
+To perform the listed deletion, explicitly confirm it:
+
+~~~bash
+apt-pacman-bridge system-migration transaction snapshots prune \
+  --older-than-days 30 --apply --confirm PRUNE
+~~~
+
+Retention safety rules:
+
+- A snapshot referenced by any valid journal is never pruned, even if that migration was rolled back successfully. Its journal remains auditable and the archive may be needed to investigate the historical execution.
+- If any discovered execution journal is malformed, unreadable, has non-private permissions or fails its integrity check, prune is blocked globally because the reference set cannot be trusted.
+- Only old orphan directories with canonical UUID names and direct regular-file contents are eligible. Symlinks, nested directories, unknown names and changed paths/inodes are skipped or rejected.
+- The prune command does not delete execution journals, never runs automatically, and defaults to dry-run. Actual removal requires both --apply and the literal --confirm PRUNE.
+- The age threshold is based on the orphan snapshot directory modification time. Keep a separate backup for migration recovery; this lifecycle command is cleanup for abandoned, unreferenced snapshots, not backup rotation for referenced rollback archives.
+
+Audit before pruning. No live migration or rollback is initiated by any Phase 22 command.
+
 ## Current limitations
 
 - Recursive closure supports the documented APT pin subset and APT `Provides` virtual-package subset. It does not implement every `/etc/apt/preferences` selector, Pacman virtual-provider enumeration, Recommends/Suggests, build profiles, or every Debian relationship semantic. APT-derived packages are limited to 64 and 8 GiB total archive size.
