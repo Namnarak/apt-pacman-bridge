@@ -182,6 +182,10 @@ class SystemMigrationDependencyResolutionTests(unittest.TestCase):
             {"alpha", "beta", "delta", "libdep"},
         )
         self.assertEqual(plan.additional_dependencies, ["libdep"])
+        self.assertRegex(plan.target_inventory_sha256, r"^[0-9a-f]{64}$")
+        self.assertRegex(plan.sync_catalog_sha256, r"^[0-9a-f]{64}$")
+        self.assertEqual(plan.pacman_architectures, ["x86_64"])
+        self.assertIn("x86_64", plan.supported_target_architectures)
         desired_reasons = {item["name"]: item["desired_install_reason"] for item in plan.pacman_packages}
         self.assertEqual(desired_reasons, {
             "alpha": "explicit",

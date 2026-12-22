@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.19.0 - Migration Transaction Planning and Approval (experimental)
+
+- Added system-migration transaction create/verify/approve subcommands to persist a destination-specific migration transaction manifest for review before any future apply implementation.
+- Transaction manifests bind the verified source manifest SHA-256, target installed-package inventory SHA-256, Pacman sync-catalog SHA-256, configured architectures and exact resolved package transaction to a canonical plan SHA-256 and document integrity SHA-256.
+- Added mode-0600 atomic manifest creation with no-overwrite by default, explicit --force replacement, strict schema/duplicate-key/symlink validation and size limits.
+- Added live verification that reloads the source manifest and reruns destination dependency resolution; any source, installed-package, sync-catalog, architecture or resolved-package drift makes the transaction stale.
+- Added explicit approval metadata bound to the exact reviewed plan hash; approval requires the exact APPROVE confirmation and a fresh READY plan. The approval record is an audit marker, not a cryptographic signature or identity proof.
+- No transaction apply, package download, install/remove/upgrade, repository refresh, or package reason changes are implemented in this phase.
+
 ## 0.18.0 - Migration Dependency Resolution (experimental)
 
 - Added system-migration resolve MANIFEST [--json] to create a read-only, destination-specific dependency plan from a verified full-system source manifest.

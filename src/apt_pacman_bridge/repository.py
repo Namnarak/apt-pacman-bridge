@@ -209,7 +209,7 @@ def fetch_https(url: str, destination: Path, *, max_bytes: int = 512 * 1024 * 10
     if parsed.scheme != "https" or not parsed.hostname:
         raise BridgeError("Refusing non-HTTPS repository request.")
     destination.parent.mkdir(parents=True, exist_ok=True)
-    request = Request(url, headers={"User-Agent": "apt-pacman-bridge/0.18.0"})
+    request = Request(url, headers={"User-Agent": "apt-pacman-bridge/0.19.0"})
     temporary = destination.with_name(destination.name + ".part")
     total = 0
     try:

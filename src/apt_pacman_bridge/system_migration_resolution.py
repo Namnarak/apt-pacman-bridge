@@ -15,6 +15,7 @@ from .errors import BridgeError
 from .system_migration import (
     _PACKAGE_NAME_RE,
     _REPO_NAME_RE,
+    _canonical_digest,
     _collect_inventory,
     _parse_info,
     _query_sync_package_catalog,
@@ -36,6 +37,10 @@ class SystemMigrationDependencyPlan:
     source_package_count: int
     target_package_count: int
     target_sync_package_count: int
+    target_inventory_sha256: str
+    sync_catalog_sha256: str
+    pacman_architectures: list[str]
+    supported_target_architectures: list[str]
     requested_roots: list[str]
     pacman_packages: list[dict]
     pacman_install_groups: list[dict]
@@ -551,6 +556,10 @@ def resolve_system_manifest_dependencies(
         source_package_count=len(source_packages),
         target_package_count=len(target_packages),
         target_sync_package_count=len(sync_catalog),
+        target_inventory_sha256=_target_inventory_fingerprint(target),
+        sync_catalog_sha256=_canonical_digest(sync_catalog),
+        pacman_architectures=list(target_architectures),
+        supported_target_architectures=list(supported_architectures),
         requested_roots=sorted(requested_roots),
         pacman_packages=pacman_packages,
         pacman_install_groups=pacman_install_groups,

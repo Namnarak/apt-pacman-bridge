@@ -87,5 +87,79 @@ class SystemMigrationCliTests(unittest.TestCase):
             self.assertEqual(system_migration_cli.main(["resolve", "/tmp/source.json"]), 1)
 
 
+    def test_transaction_create_routes_source_output_and_force(self):
+        report = {"status": "READY", "path": "/tmp/tx.json"}
+        with patch("apt_pacman_bridge.system_migration_cli.create_system_migration_transaction", return_value=report) as create, \
+             patch("apt_pacman_bridge.system_migration_cli.render_transaction_result") as render:
+            self.assertEqual(system_migration_cli.main([
+                "transaction", "create", "/tmp/source.json",
+                "--output", "/tmp/tx.json", "--force",
+            ]), 0)
+        create.assert_called_once_with("/tmp/source.json", "/tmp/tx.json", force=True)
+        render.assert_called_once_with(report)
+
+    def test_transaction_create_returns_blocked_status(self):
+        report = {"status": "BLOCKED", "path": "/tmp/tx.json"}
+        with patch("apt_pacman_bridge.system_migration_cli.create_system_migration_transaction", return_value=report), \
+             patch("apt_pacman_bridge.system_migration_cli.render_transaction_result"):
+            self.assertEqual(system_migration_cli.main([
+                "transaction", "create", "/tmp/source.json", "--output", "/tmp/tx.json",
+            ]), 1)
+
+    def test_transaction_verify_routes_source_override_and_json(self):
+        report = {
+            "integrity_valid": True,
+            "destination_current": True,
+            "plan_ready": True,
+            "approvable": True,
+            "review_state": "pending",
+        }
+        with patch("apt_pacman_bridge.system_migration_cli.verify_system_migration_transaction", return_value=report) as verify, \
+             patch("builtins.print") as output:
+            self.assertEqual(system_migration_cli.main([
+                "transaction", "verify", "/tmp/tx.json",
+                "--source-manifest", "/tmp/copied-source.json", "--json",
+            ]), 0)
+        verify.assert_called_once_with(
+            "/tmp/tx.json",
+            source_manifest="/tmp/copied-source.json",
+        )
+        output.assert_called_once()
+
+    def test_transaction_verify_returns_stale_status(self):
+        report = {
+            "integrity_valid": True,
+            "destination_current": False,
+            "plan_ready": True,
+            "approvable": False,
+            "review_state": "pending",
+            "freshness_error": "target changed",
+        }
+        with patch("apt_pacman_bridge.system_migration_cli.verify_system_migration_transaction", return_value=report), \
+             patch("apt_pacman_bridge.system_migration_cli.render_transaction_result"):
+            self.assertEqual(system_migration_cli.main(["transaction", "verify", "/tmp/tx.json"]), 1)
+
+    def test_transaction_approve_routes_hash_confirmation_and_note(self):
+        report = {"review_state": "approved", "digital_signature": False}
+        with patch("apt_pacman_bridge.system_migration_cli.approve_system_migration_transaction", return_value=report) as approve, \
+             patch("apt_pacman_bridge.system_migration_cli.render_transaction_result") as render:
+            self.assertEqual(system_migration_cli.main([
+                "transaction", "approve", "/tmp/tx.json",
+                "--approver", "Reviewer",
+                "--expected-plan-sha256", "a" * 64,
+                "--confirm", "APPROVE",
+                "--note", "Reviewed",
+            ]), 0)
+        approve.assert_called_once_with(
+            "/tmp/tx.json",
+            source_manifest=None,
+            approver="Reviewer",
+            expected_plan_sha256="a" * 64,
+            confirm="APPROVE",
+            note="Reviewed",
+        )
+        render.assert_called_once_with(report)
+
+
 if __name__ == "__main__":
     unittest.main()

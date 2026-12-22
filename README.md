@@ -509,6 +509,30 @@ The command exits 0 when no blockers remain (READY) and 1 when manual or package
 
 Resolution uses the sync databases already present on the destination and never runs pacman -Sy. It does not download package archives, install/remove/upgrade packages, change install reasons, or rebuild foreign packages. Target inventory, sync catalogue, architecture configuration, dry-run package set and selected package metadata are rechecked after planning; a concurrent change aborts the result.
 
+
+## 19. Migration Transaction Manifest and Review
+
+Once the destination dependency resolver reports READY, create a separate transaction manifest for inspection and approval:
+
+~~~bash
+# Create a private, hash-bound transaction manifest (does not apply it)
+apt-pacman-bridge system-migration transaction create ~/Backups/system-migration.json --output ~/Backups/migration-transaction.apmtx
+
+# Verify source manifest, destination inventory, sync databases and resolver output
+apt-pacman-bridge system-migration transaction verify ~/Backups/migration-transaction.apmtx
+
+# Review the plan hash shown by create/verify, then record explicit approval
+apt-pacman-bridge system-migration transaction approve ~/Backups/migration-transaction.apmtx --approver "Release Reviewer" --expected-plan-sha256 REPLACE_WITH_REVIEWED_PLAN_SHA256 --confirm APPROVE --note "Reviewed package versions, repositories and destination snapshot."
+~~~
+
+The transaction document binds the raw source manifest SHA-256, target installed-package inventory, sync-catalog fingerprint, Pacman Architecture configuration, complete selected package set, dependency order and download-size estimates. It is written atomically with mode 0600 and refuses overwrite unless --force is explicitly supplied.
+
+Verification is live and destination-specific: it re-reads the source manifest and reruns Pacman's sync-only dependency resolution on the current destination. A source file change, installed package change, sync database refresh/change, architecture setting change or altered resolver result makes the transaction stale. Use --source-manifest PATH when the source manifest has been copied to a different location.
+
+Approval is possible only for a fresh READY plan and only when the exact plan SHA-256 is supplied with the literal confirmation APPROVE. The approval record is a local human-review marker tied to the plan hash; it is not a cryptographic signature or proof of reviewer identity. Keep the file in a trusted channel.
+
+This phase intentionally stops before execution. It does not download packages, invoke pacman -S/-U/-R, refresh repositories, change install reasons or rebuild foreign packages. Approval is not permission for a future executor to skip its own final revalidation and execution confirmation.
+
 ## Current limitations
 
 - Recursive closure supports the documented APT pin subset and APT `Provides` virtual-package subset. It does not implement every `/etc/apt/preferences` selector, Pacman virtual-provider enumeration, Recommends/Suggests, build profiles, or every Debian relationship semantic. APT-derived packages are limited to 64 and 8 GiB total archive size.

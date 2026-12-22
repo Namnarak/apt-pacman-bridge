@@ -4,7 +4,14 @@
 from __future__ import annotations
 
 import argparse
+import json
 
+from .system_migration_transaction import (
+    approve_system_migration_transaction,
+    create_system_migration_transaction,
+    render_transaction_result,
+    verify_system_migration_transaction,
+)
 from .system_migration_resolution import (
     render_system_migration_dependency_plan,
     render_system_migration_dependency_plan_json,
@@ -45,6 +52,37 @@ def _parser() -> argparse.ArgumentParser:
     )
     resolve.add_argument("manifest")
     resolve.add_argument("--json", action="store_true", help="emit a machine-readable dependency plan")
+    transaction = commands.add_parser(
+        "transaction",
+        help="create, verify and approve a hash-bound migration transaction manifest",
+    )
+    transaction_commands = transaction.add_subparsers(dest="transaction_action", required=True)
+    create = transaction_commands.add_parser(
+        "create",
+        help="resolve packages and write a private review transaction manifest",
+    )
+    create.add_argument("manifest", help="source system migration manifest")
+    create.add_argument("--output", required=True, help="transaction manifest destination")
+    create.add_argument("--force", action="store_true", help="replace an existing transaction manifest")
+    create.add_argument("--json", action="store_true", help="emit a machine-readable creation report")
+    verify_transaction = transaction_commands.add_parser(
+        "verify",
+        help="verify integrity and re-resolve against the current destination",
+    )
+    verify_transaction.add_argument("transaction")
+    verify_transaction.add_argument("--source-manifest", help="override the source manifest path stored in the transaction")
+    verify_transaction.add_argument("--json", action="store_true", help="emit a machine-readable verification report")
+    approve = transaction_commands.add_parser(
+        "approve",
+        help="record human approval bound to the exact, freshly verified plan hash",
+    )
+    approve.add_argument("transaction")
+    approve.add_argument("--source-manifest", help="override the source manifest path stored in the transaction")
+    approve.add_argument("--approver", required=True, help="reviewer's name or identifier")
+    approve.add_argument("--expected-plan-sha256", required=True, help="exact plan hash reviewed by the approver")
+    approve.add_argument("--confirm", required=True, choices=["APPROVE"])
+    approve.add_argument("--note", help="optional review note (max 500 characters)")
+    approve.add_argument("--json", action="store_true", help="emit a machine-readable approval report")
     return parser
 
 
@@ -73,4 +111,40 @@ def main(argv: list[str]) -> int:
         else:
             render_system_migration_dependency_plan(plan)
         return 0 if plan.ready else 1
+    if args.action == "transaction":
+        if args.transaction_action == "create":
+            report = create_system_migration_transaction(
+                args.manifest,
+                args.output,
+                force=args.force,
+            )
+            if args.json:
+                print(json.dumps(report, ensure_ascii=False, sort_keys=True, indent=2))
+            else:
+                render_transaction_result(report)
+            return 0 if report["status"] == "READY" else 1
+        if args.transaction_action == "verify":
+            report = verify_system_migration_transaction(
+                args.transaction,
+                source_manifest=args.source_manifest,
+            )
+            if args.json:
+                print(json.dumps(report, ensure_ascii=False, sort_keys=True, indent=2))
+            else:
+                render_transaction_result(report)
+            return 0 if report["integrity_valid"] and report["destination_current"] else 1
+        if args.transaction_action == "approve":
+            report = approve_system_migration_transaction(
+                args.transaction,
+                source_manifest=args.source_manifest,
+                approver=args.approver,
+                expected_plan_sha256=args.expected_plan_sha256,
+                confirm=args.confirm,
+                note=args.note,
+            )
+            if args.json:
+                print(json.dumps(report, ensure_ascii=False, sort_keys=True, indent=2))
+            else:
+                render_transaction_result(report)
+            return 0
     return 2
