@@ -6,6 +6,12 @@ from __future__ import annotations
 import argparse
 import json
 
+from .system_migration_executor import (
+    execute_system_migration_transaction,
+    preflight_system_migration_transaction,
+    recover_system_migration_execution,
+    render_executor_result,
+)
 from .system_migration_transaction import (
     approve_system_migration_transaction,
     create_system_migration_transaction,
@@ -83,6 +89,28 @@ def _parser() -> argparse.ArgumentParser:
     approve.add_argument("--confirm", required=True, choices=["APPROVE"])
     approve.add_argument("--note", help="optional review note (max 500 characters)")
     approve.add_argument("--json", action="store_true", help="emit a machine-readable approval report")
+    preflight = transaction_commands.add_parser(
+        "preflight",
+        help="revalidate an approved transaction and dry-run the exact Pacman package set",
+    )
+    preflight.add_argument("transaction")
+    preflight.add_argument("--source-manifest", help="override the source manifest path")
+    preflight.add_argument("--json", action="store_true", help="emit a machine-readable preflight report")
+    apply = transaction_commands.add_parser(
+        "apply",
+        help="download verified archives and apply one approved Pacman transaction",
+    )
+    apply.add_argument("transaction")
+    apply.add_argument("--source-manifest", help="override the source manifest path")
+    apply.add_argument("--confirm-plan-sha256", required=True, help="full SHA-256 of the plan you reviewed")
+    apply.add_argument("--confirm", required=True, choices=["APPLY"])
+    apply.add_argument("--json", action="store_true", help="emit a machine-readable execution report")
+    recover = transaction_commands.add_parser(
+        "recover",
+        help="read-only inspection of a migration execution journal after interruption",
+    )
+    recover.add_argument("execution_id", help="execution UUID printed before Pacman was invoked")
+    recover.add_argument("--json", action="store_true", help="emit a machine-readable recovery report")
     return parser
 
 
@@ -146,5 +174,34 @@ def main(argv: list[str]) -> int:
                 print(json.dumps(report, ensure_ascii=False, sort_keys=True, indent=2))
             else:
                 render_transaction_result(report)
+            return 0
+        if args.transaction_action == "preflight":
+            report = preflight_system_migration_transaction(
+                args.transaction,
+                source_manifest=args.source_manifest,
+            )
+            if args.json:
+                print(json.dumps(report, ensure_ascii=False, sort_keys=True, indent=2))
+            else:
+                render_executor_result(report)
+            return 0
+        if args.transaction_action == "apply":
+            report = execute_system_migration_transaction(
+                args.transaction,
+                source_manifest=args.source_manifest,
+                confirm_plan_sha256=args.confirm_plan_sha256,
+                confirm=args.confirm,
+            )
+            if args.json:
+                print(json.dumps(report, ensure_ascii=False, sort_keys=True, indent=2))
+            else:
+                render_executor_result(report)
+            return 0
+        if args.transaction_action == "recover":
+            report = recover_system_migration_execution(args.execution_id)
+            if args.json:
+                print(json.dumps(report, ensure_ascii=False, sort_keys=True, indent=2))
+            else:
+                render_executor_result(report)
             return 0
     return 2

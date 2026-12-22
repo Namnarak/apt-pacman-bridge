@@ -161,5 +161,47 @@ class SystemMigrationCliTests(unittest.TestCase):
         render.assert_called_once_with(report)
 
 
+    def test_transaction_preflight_routes_source_override_and_json(self):
+        report = {"status": "READY", "package_count": 3}
+        with patch("apt_pacman_bridge.system_migration_cli.preflight_system_migration_transaction", return_value=report) as preflight, \
+             patch("builtins.print") as output:
+            self.assertEqual(system_migration_cli.main([
+                "transaction", "preflight", "/tmp/tx.json",
+                "--source-manifest", "/tmp/source.json", "--json",
+            ]), 0)
+        preflight.assert_called_once_with(
+            "/tmp/tx.json",
+            source_manifest="/tmp/source.json",
+        )
+        output.assert_called_once()
+
+    def test_transaction_apply_routes_full_plan_confirmation(self):
+        report = {"status": "SUCCEEDED", "package_count": 3}
+        with patch("apt_pacman_bridge.system_migration_cli.execute_system_migration_transaction", return_value=report) as apply, \
+             patch("apt_pacman_bridge.system_migration_cli.render_executor_result") as render:
+            self.assertEqual(system_migration_cli.main([
+                "transaction", "apply", "/tmp/tx.json",
+                "--confirm-plan-sha256", "a" * 64,
+                "--confirm", "APPLY",
+            ]), 0)
+        apply.assert_called_once_with(
+            "/tmp/tx.json",
+            source_manifest=None,
+            confirm_plan_sha256="a" * 64,
+            confirm="APPLY",
+        )
+        render.assert_called_once_with(report)
+
+    def test_transaction_recover_routes_execution_id(self):
+        report = {"observed_state": "APPLIED", "read_only": True}
+        with patch("apt_pacman_bridge.system_migration_cli.recover_system_migration_execution", return_value=report) as recover, \
+             patch("builtins.print") as output:
+            self.assertEqual(system_migration_cli.main([
+                "transaction", "recover", "12345678-1234-1234-1234-123456789abc", "--json",
+            ]), 0)
+        recover.assert_called_once_with("12345678-1234-1234-1234-123456789abc")
+        output.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()

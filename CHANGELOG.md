@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.20.0 - Approved Migration Transaction Executor (experimental)
+
+- Added system-migration transaction preflight/apply/recover commands; apply requires an approved plan, the full plan SHA-256 and the literal APPLY confirmation, then retains Pacman's own interactive transaction prompt.
+- Revalidates the source manifest, destination inventory, existing sync catalogue, architecture configuration and exact Pacman solver package set immediately before execution.
+- Downloads the selected package archives into a private temporary cache using version lower-bound targets, then verifies every archive's exact name/version/architecture against the approved plan and preflights the complete local archive transaction with pacman -Up.
+- Applies all verified archives in one pacman -U transaction; does not use pacman -S, does not refresh repositories and does not skip Pacman's signature policy.
+- Restores desired explicit/dependency install reasons with Pacman database operations after a successful package transaction.
+- Writes mode-0600 atomic execution journals before package changes, records before/after versions/reasons and archive SHA-256, and exposes read-only recovery inspection for succeeded/failed/incomplete/interrupted operations.
+- Rejects installed-package downgrades with Pacman's version comparator and rehashes staged archives again immediately before apply; limits each execution to 64 packages. Recovery does not retry or roll back automatically; partial state requires inspection and a newly reviewed decision.
+
 ## 0.19.0 - Migration Transaction Planning and Approval (experimental)
 
 - Added system-migration transaction create/verify/approve subcommands to persist a destination-specific migration transaction manifest for review before any future apply implementation.

@@ -1,0 +1,539 @@
+# Copyright (C) 2026 Cytech Team
+# SPDX-License-Identifier: GPL-3.0-only
+import hashlib
+import json
+import os
+import tempfile
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from apt_pacman_bridge.errors import BridgeError
+from apt_pacman_bridge.system_migration import export_system_manifest
+from apt_pacman_bridge.system_migration_executor import (
+    execute_system_migration_transaction,
+    preflight_system_migration_transaction,
+    recover_system_migration_execution,
+)
+from apt_pacman_bridge.system_migration_transaction import (
+    approve_system_migration_transaction,
+    create_system_migration_transaction,
+)
+from test_system_migration import PacmanFixtureRunner
+
+
+class MigrationPlan:
+    def __init__(self, source: Path, *, ready=True, desired_reason="explicit", empty=False):
+        self.data = {
+            "source_manifest": str(source.resolve()),
+            "source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+            "target_architecture": "x86_64",
+            "target_os": "FixtureOS",
+            "source_package_count": 1,
+            "target_package_count": 1,
+            "target_sync_package_count": 1,
+            "target_inventory_sha256": "1" * 64,
+            "sync_catalog_sha256": "2" * 64,
+            "pacman_architectures": ["x86_64"],
+            "supported_target_architectures": ["x86_64"],
+            "requested_roots": ["alpha"] if ready and not empty else [],
+            "pacman_packages": ([{
+                "name": "alpha",
+                "version": "1.2-1",
+                "repository": "core",
+                "download_size_bytes": 2048,
+                "architecture": "x86_64",
+                "desired_install_reason": desired_reason,
+            }] if ready and not empty else []),
+            "pacman_install_groups": ([{"packages": ["alpha"], "cyclic": False}] if ready and not empty else []),
+            "source_dependency_groups": [],
+            "additional_dependencies": [],
+            "missing_explicit_unavailable": [],
+            "missing_dependency_unavailable": [],
+            "missing_foreign_packages": [],
+            "incompatible_package_architectures": [],
+            "total_download_size_bytes": 2048 if ready and not empty else 0,
+            "blockers": [] if ready else ["blocked"],
+            "warnings": [],
+            "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "ready": ready,
+            "status": "READY" if ready else "BLOCKED",
+            "summary": {
+                "source_packages": 1,
+                "target_packages": 1,
+                "sync_packages": 1,
+                "requested_roots": 1 if ready and not empty else 0,
+                "pacman_packages": 1 if ready and not empty else 0,
+                "desired_explicit": 1 if ready and not empty and desired_reason == "explicit" else 0,
+                "desired_dependency": 1 if ready and not empty and desired_reason == "dependency" else 0,
+                "additional_dependencies": 0,
+                "manual_foreign_packages": 0,
+                "missing_explicit_unavailable": 0,
+                "missing_dependency_unavailable": 0,
+                "incompatible_architectures": 0,
+                "download_size_bytes": 2048 if ready and not empty else 0,
+                "blockers": 0 if ready else 1,
+                "warnings": 0,
+            },
+        }
+
+    def to_dict(self):
+        return dict(self.data)
+
+
+class FixtureResolver:
+    def __init__(self, source: Path, *, ready=True, desired_reason="explicit", empty=False):
+        self.source = source
+        self.ready = ready
+        self.desired_reason = desired_reason
+        self.empty = empty
+        self.calls = 0
+
+    def __call__(self, source_manifest):
+        self.calls += 1
+        return MigrationPlan(
+            Path(source_manifest),
+            ready=self.ready,
+            desired_reason=self.desired_reason,
+            empty=self.empty,
+        )
+
+
+class PacmanExecutorRunner:
+    def __init__(self, *, selected_version="1.2-1", download_version="1.2-1",
+                 download_architecture="x86_64", fail_install=False,
+                 partial_install=False, mutate_on_download=False,
+                 tamper_archive_on_preflight=False,
+                 local_preflight_output="alpha|1.2-1|2048|local\n"):
+        self.calls = []
+        self.selected_version = selected_version
+        self.download_version = download_version
+        self.download_architecture = download_architecture
+        self.fail_install = fail_install
+        self.partial_install = partial_install
+        self.mutate_on_download = mutate_on_download
+        self.tamper_archive_on_preflight = tamper_archive_on_preflight
+        self.local_preflight_output = local_preflight_output
+        self.installed = {"base": "1.0-1"}
+        self.explicit = {"base"}
+        self.dependencies = set()
+
+    @staticmethod
+    def _result(code=0, stdout="", stderr=""):
+        return SimpleNamespace(returncode=code, stdout=stdout, stderr=stderr)
+
+    def __call__(self, command, **kwargs):
+        command = [str(item) for item in command]
+        self.calls.append(command)
+        args = command[1:] if command and command[0] == "pacman" else command
+        if args[:1] == ["-Sl"]:
+            return self._result(stdout=f"core alpha {self.selected_version}\n")
+        if args[:1] == ["-Sp"]:
+            return self._result(stdout=(
+                f"alpha|{self.selected_version}|core|2048|x86_64\n"
+            ))
+        if command[:1] == ["vercmp"]:
+            current, target = command[1], command[2]
+            def parts(value):
+                return tuple(int(part) if part.isdigit() else part for part in value.replace("-", ".").split("."))
+            try:
+                left, right = parts(current), parts(target)
+                comparison = "1" if left > right else "-1" if left < right else "0"
+            except TypeError:
+                comparison = "0"
+            return self._result(stdout=comparison + "\n")
+        if args[:1] == ["-Q"]:
+            return self._result(stdout="".join(
+                f"{name} {version}\n" for name, version in sorted(self.installed.items())
+            ))
+        if args[:1] == ["-Qqe"]:
+            return self._result(stdout="".join(f"{name}\n" for name in sorted(self.explicit)))
+        if args[:1] == ["-Qqd"]:
+            return self._result(stdout="".join(f"{name}\n" for name in sorted(self.dependencies)))
+        if args[:1] == ["-Sw"]:
+            cachedir = Path(args[args.index("--cachedir") + 1])
+            cachedir.mkdir(parents=True, exist_ok=True)
+            (cachedir / f"alpha-{self.download_version}-{self.download_architecture}.pkg.tar.zst").write_bytes(b"fixture package bytes")
+            if self.mutate_on_download:
+                self.installed["unrelated"] = "2.0-1"
+            return self._result()
+        if args[:1] == ["-Qip"]:
+            return self._result(stdout=(
+                f"Name            : alpha\n"
+                f"Version         : {self.download_version}\n"
+                f"Architecture    : {self.download_architecture}\n"
+                f"Description     : fixture\n"
+            ))
+        if args[:1] == ["-Up"]:
+            if self.tamper_archive_on_preflight:
+                Path(args[-1]).write_bytes(b"tampered after archive verification")
+            return self._result(stdout=self.local_preflight_output)
+        if args[:1] == ["-U"]:
+            if self.partial_install:
+                self.installed["alpha"] = "1.2-1"
+                self.explicit.add("alpha")
+                return self._result(1, stderr="fixture partial transaction")
+            if self.fail_install:
+                return self._result(1, stderr="fixture install rejected")
+            self.installed["alpha"] = "1.2-1"
+            self.explicit.add("alpha")
+            return self._result()
+        if args[:2] == ["-D", "--asexplicit"]:
+            self.explicit.update(args[3:])
+            self.dependencies.difference_update(args[3:])
+            return self._result()
+        if args[:2] == ["-D", "--asdeps"]:
+            self.dependencies.update(args[3:])
+            self.explicit.difference_update(args[3:])
+            return self._result()
+        return self._result(1, stderr=f"unexpected command: {command!r}")
+
+
+class SystemMigrationExecutorTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.source = self.root / "source.json"
+        export_system_manifest(
+            self.source,
+            runner=PacmanFixtureRunner(),
+            lock_path=self.root / "source-db.lck",
+        )
+        self.transaction = self.root / "approved.apmtx"
+        self.resolver = FixtureResolver(self.source)
+        self.create_report = create_system_migration_transaction(
+            self.source,
+            self.transaction,
+            resolver=self.resolver,
+        )
+        self.approve_report = approve_system_migration_transaction(
+            self.transaction,
+            approver="Phase 20 Test Reviewer",
+            expected_plan_sha256=self.create_report["plan_sha256"],
+            confirm="APPROVE",
+            resolver=self.resolver,
+        )
+        self.lock = self.root / "db.lck"
+        self.state_env = patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "state")})
+        self.state_env.start()
+        self.addCleanup(self.state_env.stop)
+
+    def _create_approved_transaction(self, name, resolver):
+        transaction = self.root / name
+        created = create_system_migration_transaction(
+            self.source,
+            transaction,
+            resolver=resolver,
+        )
+        approve_system_migration_transaction(
+            transaction,
+            approver="Phase 20 Test Reviewer",
+            expected_plan_sha256=created["plan_sha256"],
+            confirm="APPROVE",
+            resolver=resolver,
+        )
+        return transaction, created
+
+    def test_preflight_revalidates_approved_plan_and_solver_selection(self):
+        runner = PacmanExecutorRunner()
+        report = preflight_system_migration_transaction(
+            self.transaction,
+            resolver=self.resolver,
+            runner=runner,
+            lock_path=self.lock,
+        )
+        self.assertEqual(report["status"], "READY")
+        self.assertTrue(report["approval_valid"])
+        self.assertTrue(report["destination_current"])
+        self.assertEqual(report["package_count"], 1)
+        self.assertTrue(any("alpha>=1.2-1" in token for token in report["targets"]))
+        self.assertFalse(report["downloads_started"])
+        self.assertFalse(report["package_changes_started"])
+        self.assertFalse(any(cmd[1:2] in (["-Sw"], ["-U"], ["-S"]) for cmd in runner.calls))
+
+    def test_preflight_rejects_pending_transaction(self):
+        pending = self.root / "pending.apmtx"
+        create_system_migration_transaction(
+            self.source,
+            pending,
+            resolver=self.resolver,
+        )
+        with self.assertRaisesRegex(BridgeError, "must be explicitly approved"):
+            preflight_system_migration_transaction(
+                pending,
+                resolver=self.resolver,
+                runner=PacmanExecutorRunner(),
+                lock_path=self.lock,
+            )
+
+    def test_preflight_rejects_solver_version_or_package_set_drift(self):
+        runner = PacmanExecutorRunner(selected_version="1.3-1")
+        with self.assertRaisesRegex(BridgeError, "no longer selects"):
+            preflight_system_migration_transaction(
+                self.transaction,
+                resolver=self.resolver,
+                runner=runner,
+                lock_path=self.lock,
+            )
+        self.assertFalse(any(cmd[1:2] in (["-Sw"], ["-U"]) for cmd in runner.calls))
+
+    def test_preflight_rejects_a_downgrade_of_an_already_installed_package(self):
+        runner = PacmanExecutorRunner()
+        runner.installed["alpha"] = "1.3-1"
+        runner.explicit.add("alpha")
+        with self.assertRaisesRegex(BridgeError, "would downgrade"):
+            preflight_system_migration_transaction(
+                self.transaction,
+                resolver=self.resolver,
+                runner=runner,
+                lock_path=self.lock,
+            )
+        self.assertFalse(any(cmd[1:2] == ["-Sw"] for cmd in runner.calls))
+
+    def test_preflight_refuses_pacman_lock(self):
+        self.lock.touch()
+        with self.assertRaisesRegex(BridgeError, "database lock"):
+            preflight_system_migration_transaction(
+                self.transaction,
+                resolver=self.resolver,
+                runner=PacmanExecutorRunner(),
+                lock_path=self.lock,
+            )
+
+    def test_apply_requires_exact_confirmation_and_plan_hash(self):
+        runner = PacmanExecutorRunner()
+        with self.assertRaisesRegex(BridgeError, "full 64-character"):
+            execute_system_migration_transaction(
+                self.transaction,
+                confirm_plan_sha256="bad",
+                confirm="APPLY",
+                resolver=self.resolver,
+                runner=runner,
+                lock_path=self.lock,
+            )
+        with self.assertRaisesRegex(BridgeError, "exact confirmation"):
+            execute_system_migration_transaction(
+                self.transaction,
+                confirm_plan_sha256=self.create_report["plan_sha256"],
+                confirm="YES",
+                resolver=self.resolver,
+                runner=runner,
+                lock_path=self.lock,
+            )
+        self.assertFalse(any(cmd[1:2] == ["-Sw"] for cmd in runner.calls))
+
+    def test_apply_rejects_wrong_plan_hash_before_download(self):
+        runner = PacmanExecutorRunner()
+        with self.assertRaisesRegex(BridgeError, "does not match"):
+            execute_system_migration_transaction(
+                self.transaction,
+                confirm_plan_sha256="0" * 64,
+                confirm="APPLY",
+                resolver=self.resolver,
+                runner=runner,
+                lock_path=self.lock,
+            )
+        self.assertFalse(any(cmd[1:2] == ["-Sw"] for cmd in runner.calls))
+
+    def test_apply_downloads_verifies_archives_and_runs_one_local_transaction(self):
+        runner = PacmanExecutorRunner()
+        with patch("apt_pacman_bridge.system_migration_executor.os.geteuid", return_value=0):
+            report = execute_system_migration_transaction(
+                self.transaction,
+                confirm_plan_sha256=self.create_report["plan_sha256"],
+                confirm="APPLY",
+                resolver=self.resolver,
+                runner=runner,
+                lock_path=self.lock,
+            )
+        self.assertEqual(report["status"], "SUCCEEDED")
+        self.assertEqual(report["package_count"], 1)
+        self.assertTrue(report["installed_reasons_applied"])
+        self.assertTrue(any(cmd[1:2] == ["-Sw"] for cmd in runner.calls))
+        self.assertTrue(any(cmd[1:2] == ["-Up"] for cmd in runner.calls))
+        install_commands = [cmd for cmd in runner.calls if cmd[1:2] == ["-U"]]
+        self.assertEqual(len(install_commands), 1)
+        self.assertTrue(any(cmd[1:2] == ["-D"] and "--asexplicit" in cmd for cmd in runner.calls))
+        self.assertFalse(any(cmd[1:2] == ["-S"] for cmd in runner.calls))
+        self.assertEqual(runner.installed["alpha"], "1.2-1")
+        recovery = recover_system_migration_execution(report["execution_id"], runner=runner)
+        self.assertEqual(recovery["observed_state"], "APPLIED")
+        self.assertTrue(recovery["read_only"])
+        self.assertFalse(recovery["journal_updated"])
+
+    def test_apply_rejects_downloaded_archive_version_drift_before_install(self):
+        runner = PacmanExecutorRunner(download_version="1.3-1")
+        with patch("apt_pacman_bridge.system_migration_executor.os.geteuid", return_value=0):
+            with self.assertRaisesRegex(BridgeError, "does not match approved"):
+                execute_system_migration_transaction(
+                    self.transaction,
+                    confirm_plan_sha256=self.create_report["plan_sha256"],
+                    confirm="APPLY",
+                    resolver=self.resolver,
+                    runner=runner,
+                    lock_path=self.lock,
+                )
+        self.assertFalse(any(cmd[1:2] == ["-U"] for cmd in runner.calls))
+
+    def test_apply_records_failed_journal_when_pacman_returns_failure(self):
+        runner = PacmanExecutorRunner(fail_install=True)
+        with patch("apt_pacman_bridge.system_migration_executor.os.geteuid", return_value=0):
+            with self.assertRaisesRegex(BridgeError, "is failed"):
+                execute_system_migration_transaction(
+                    self.transaction,
+                    confirm_plan_sha256=self.create_report["plan_sha256"],
+                    confirm="APPLY",
+                    resolver=self.resolver,
+                    runner=runner,
+                    lock_path=self.lock,
+                )
+        state_root = self.root / "state" / "apt-pacman-bridge" / "system-migrations"
+        journals = list(state_root.glob("*.json"))
+        self.assertEqual(len(journals), 1)
+        journal = json.loads(journals[0].read_text())
+        self.assertEqual(journal["status"], "failed")
+        recovery = recover_system_migration_execution(journal["transaction_id"], runner=runner)
+        self.assertEqual(recovery["observed_state"], "NOT_APPLIED")
+
+    def test_partial_pacman_result_is_journaled_as_incomplete(self):
+        runner = PacmanExecutorRunner(partial_install=True)
+        with patch("apt_pacman_bridge.system_migration_executor.os.geteuid", return_value=0):
+            with self.assertRaisesRegex(BridgeError, "is incomplete"):
+                execute_system_migration_transaction(
+                    self.transaction,
+                    confirm_plan_sha256=self.create_report["plan_sha256"],
+                    confirm="APPLY",
+                    resolver=self.resolver,
+                    runner=runner,
+                    lock_path=self.lock,
+                )
+        state_root = self.root / "state" / "apt-pacman-bridge" / "system-migrations"
+        journal = json.loads(next(state_root.glob("*.json")).read_text())
+        self.assertEqual(journal["status"], "incomplete")
+
+    def test_apply_rejects_downloaded_architecture_drift_before_install(self):
+        runner = PacmanExecutorRunner(download_architecture="aarch64")
+        with patch("apt_pacman_bridge.system_migration_executor.os.geteuid", return_value=0):
+            with self.assertRaisesRegex(BridgeError, "does not match approved"):
+                execute_system_migration_transaction(
+                    self.transaction,
+                    confirm_plan_sha256=self.create_report["plan_sha256"],
+                    confirm="APPLY",
+                    resolver=self.resolver,
+                    runner=runner,
+                    lock_path=self.lock,
+                )
+        self.assertFalse(any(cmd[1:2] == ["-U"] for cmd in runner.calls))
+
+    def test_apply_rejects_local_transaction_package_set_drift(self):
+        runner = PacmanExecutorRunner(local_preflight_output="alpha|9.9-9|2048|local\n")
+        with patch("apt_pacman_bridge.system_migration_executor.os.geteuid", return_value=0):
+            with self.assertRaisesRegex(BridgeError, "did not select exactly"):
+                execute_system_migration_transaction(
+                    self.transaction,
+                    confirm_plan_sha256=self.create_report["plan_sha256"],
+                    confirm="APPLY",
+                    resolver=self.resolver,
+                    runner=runner,
+                    lock_path=self.lock,
+                )
+        self.assertFalse(any(cmd[1:2] == ["-U"] for cmd in runner.calls))
+
+    def test_apply_rechecks_archive_digest_after_local_preflight(self):
+        runner = PacmanExecutorRunner(tamper_archive_on_preflight=True)
+        with patch("apt_pacman_bridge.system_migration_executor.os.geteuid", return_value=0):
+            with self.assertRaisesRegex(BridgeError, "SHA-256 changed before apply"):
+                execute_system_migration_transaction(
+                    self.transaction,
+                    confirm_plan_sha256=self.create_report["plan_sha256"],
+                    confirm="APPLY",
+                    resolver=self.resolver,
+                    runner=runner,
+                    lock_path=self.lock,
+                )
+        self.assertFalse(any(cmd[1:2] == ["-U"] for cmd in runner.calls))
+
+    def test_apply_detects_installed_inventory_drift_after_download(self):
+        runner = PacmanExecutorRunner(mutate_on_download=True)
+        with patch("apt_pacman_bridge.system_migration_executor.os.geteuid", return_value=0):
+            with self.assertRaisesRegex(BridgeError, "inventory changed during download"):
+                execute_system_migration_transaction(
+                    self.transaction,
+                    confirm_plan_sha256=self.create_report["plan_sha256"],
+                    confirm="APPLY",
+                    resolver=self.resolver,
+                    runner=runner,
+                    lock_path=self.lock,
+                )
+        self.assertFalse(any(cmd[1:2] == ["-U"] for cmd in runner.calls))
+
+    def test_execution_journal_tampering_is_detected(self):
+        runner = PacmanExecutorRunner()
+        with patch("apt_pacman_bridge.system_migration_executor.os.geteuid", return_value=0):
+            report = execute_system_migration_transaction(
+                self.transaction,
+                confirm_plan_sha256=self.create_report["plan_sha256"],
+                confirm="APPLY",
+                resolver=self.resolver,
+                runner=runner,
+                lock_path=self.lock,
+            )
+        journal_path = Path(report["journal"])
+        journal = json.loads(journal_path.read_text())
+        journal["packages"][0]["expected_version"] = "9.9-9"
+        journal_path.write_text(json.dumps(journal))
+        with self.assertRaisesRegex(BridgeError, "integrity hash"):
+            recover_system_migration_execution(report["execution_id"], runner=runner)
+
+    def test_dependency_reason_is_restored_after_install(self):
+        resolver = FixtureResolver(self.source, desired_reason="dependency")
+        transaction, created = self._create_approved_transaction("dependency.apmtx", resolver)
+        runner = PacmanExecutorRunner()
+        with patch("apt_pacman_bridge.system_migration_executor.os.geteuid", return_value=0):
+            report = execute_system_migration_transaction(
+                transaction,
+                confirm_plan_sha256=created["plan_sha256"],
+                confirm="APPLY",
+                resolver=resolver,
+                runner=runner,
+                lock_path=self.lock,
+            )
+        self.assertEqual(report["status"], "SUCCEEDED")
+        self.assertIn("alpha", runner.dependencies)
+        self.assertNotIn("alpha", runner.explicit)
+        self.assertTrue(any(cmd[1:2] == ["-D"] and "--asdeps" in cmd for cmd in runner.calls))
+
+    def test_empty_approved_transaction_is_noop_without_pacman_apply_or_journal(self):
+        resolver = FixtureResolver(self.source, empty=True)
+        transaction, created = self._create_approved_transaction("empty.apmtx", resolver)
+        runner = PacmanExecutorRunner()
+        report = preflight_system_migration_transaction(
+            transaction,
+            resolver=resolver,
+            runner=runner,
+            lock_path=self.lock,
+        )
+        self.assertEqual(report["status"], "NOOP")
+        applied = execute_system_migration_transaction(
+            transaction,
+            confirm_plan_sha256=created["plan_sha256"],
+            confirm="APPLY",
+            resolver=resolver,
+            runner=runner,
+            lock_path=self.lock,
+        )
+        self.assertEqual(applied["status"], "NOOP")
+        self.assertFalse(any(cmd[1:2] in (["-Sw"], ["-U"], ["-S"]) for cmd in runner.calls))
+        state_root = self.root / "state" / "apt-pacman-bridge" / "system-migrations"
+        self.assertFalse(list(state_root.glob("*.json")))
+
+    def test_recovery_rejects_invalid_execution_id(self):
+        with self.assertRaisesRegex(BridgeError, "canonical UUID"):
+            recover_system_migration_execution("../escape", runner=PacmanExecutorRunner())
+
+
+if __name__ == "__main__":
+    unittest.main()

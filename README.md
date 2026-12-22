@@ -533,6 +533,34 @@ Approval is possible only for a fresh READY plan and only when the exact plan SH
 
 This phase intentionally stops before execution. It does not download packages, invoke pacman -S/-U/-R, refresh repositories, change install reasons or rebuild foreign packages. Approval is not permission for a future executor to skip its own final revalidation and execution confirmation.
 
+## 20. Approved Migration Transaction Executor
+
+After Phase 19 has created and approved a transaction manifest, run a fresh preflight on the destination:
+
+~~~bash
+apt-pacman-bridge system-migration transaction preflight ~/Backups/migration-transaction.apmtx
+~~~
+
+The preflight reopens the source manifest, rechecks the current destination inventory and sync catalogue, checks the approval marker, and reruns Pacman's exact package/version solver. It does not download archives or change packages.
+
+To apply, copy the full plan SHA-256 from the approved transaction report and provide both explicit confirmations:
+
+~~~bash
+apt-pacman-bridge system-migration transaction apply   ~/Backups/migration-transaction.apmtx   --confirm-plan-sha256 FULL_64_CHARACTER_PLAN_SHA256   --confirm APPLY
+~~~
+
+The executor stages archives in a temporary cache using Pacman's sync/download operation, verifies each archive's package name, exact version and architecture against the approved plan, and runs a complete local-archive preflight. It then revalidates the destination again, rejects downgrades using Pacman's version comparator, rechecks each staged archive SHA-256 after local preflight, and sends every staged archive to one pacman -U transaction. Pacman performs its normal package-signature checks and displays its own interactive confirmation; the bridge does not pass --noconfirm.
+
+After a successful package transaction, the executor sets each package's explicit/dependency install reason to the value recorded in the source manifest. Each execution is limited to 64 packages. Repositories are not refreshed by the executor. If sync databases change, the solver selects a different package/version, any archive metadata differs, the installed package state changes during staging, or Pacman reports a lock, apply is aborted before the package transaction.
+
+The bridge writes a mode-0600 execution journal before invoking Pacman. It records the approved plan hash, before/after package versions and install reasons, staged archive SHA-256 values, command results and one of the states applying, succeeded, failed or incomplete. Inspect a journal after interruption or partial execution using its execution UUID:
+
+~~~bash
+apt-pacman-bridge system-migration transaction recover EXECUTION_UUID
+~~~
+
+Recovery is read-only: it compares actual versions/reasons with the journal and does not retry, roll back or rewrite the journal. Do not blindly rerun an incomplete transaction; inspect the current system, resolve any partial state and create a newly reviewed plan. This executor does not provide automated rollback of a full-system migration.
+
 ## Current limitations
 
 - Recursive closure supports the documented APT pin subset and APT `Provides` virtual-package subset. It does not implement every `/etc/apt/preferences` selector, Pacman virtual-provider enumeration, Recommends/Suggests, build profiles, or every Debian relationship semantic. APT-derived packages are limited to 64 and 8 GiB total archive size.
