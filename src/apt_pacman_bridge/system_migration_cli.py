@@ -10,6 +10,7 @@ from .system_migration_executor import (
     execute_system_migration_transaction,
     preflight_system_migration_transaction,
     recover_system_migration_execution,
+    rollback_system_migration_execution,
     render_executor_result,
 )
 from .system_migration_transaction import (
@@ -111,6 +112,14 @@ def _parser() -> argparse.ArgumentParser:
     )
     recover.add_argument("execution_id", help="execution UUID printed before Pacman was invoked")
     recover.add_argument("--json", action="store_true", help="emit a machine-readable recovery report")
+    rollback = transaction_commands.add_parser(
+        "rollback",
+        help="restore exact pre-migration package versions/reasons and remove newly introduced packages",
+    )
+    rollback.add_argument("execution_id", help="execution UUID printed by the apply command")
+    rollback.add_argument("--confirm-plan-sha256", required=True, help="full execution plan SHA-256")
+    rollback.add_argument("--confirm", required=True, choices=["ROLLBACK"])
+    rollback.add_argument("--json", action="store_true", help="emit a machine-readable rollback report")
     return parser
 
 
@@ -199,6 +208,17 @@ def main(argv: list[str]) -> int:
             return 0
         if args.transaction_action == "recover":
             report = recover_system_migration_execution(args.execution_id)
+            if args.json:
+                print(json.dumps(report, ensure_ascii=False, sort_keys=True, indent=2))
+            else:
+                render_executor_result(report)
+            return 0
+        if args.transaction_action == "rollback":
+            report = rollback_system_migration_execution(
+                args.execution_id,
+                confirm_plan_sha256=args.confirm_plan_sha256,
+                confirm=args.confirm,
+            )
             if args.json:
                 print(json.dumps(report, ensure_ascii=False, sort_keys=True, indent=2))
             else:

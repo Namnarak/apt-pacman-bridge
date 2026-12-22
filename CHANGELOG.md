@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.21.0 - Migration Recovery and Rollback (experimental)
+
+- Added durable pre-migration archive snapshots for every package that will be replaced at a different version; apply is blocked unless the exact old archive exists in a configured Pacman CacheDir and passes Pacman's local archive preflight.
+- Copies the old package archive and its detached .sig sidecar when present into a private mode-0700 per-execution snapshot directory; snapshot files use mode 0600 and are bound to SHA-256, size, exact package name/version/architecture and execution UUID.
+- Upgraded execution journals to v2 with backward-compatible v1 recovery reads, per-package rollback snapshot references and a separately journaled rollback state machine.
+- Added system-migration transaction rollback EXECUTION_UUID, requiring the full plan SHA-256 and literal ROLLBACK confirmation.
+- Rollback refuses package version/install-reason drift, missing/tampered archives, changed signatures, a live Pacman lock, and external reverse dependencies of newly introduced packages.
+- Restores prior package versions first, restores their original explicit/dependency install reasons, then removes newly introduced packages using Pacman's plain -R transaction after -Rp preflight; no cascade, recursive removal, nodeps or --noconfirm.
+- Journals each rollback stage and supports resuming incomplete restore/removal operations after rechecking live state. Recovery reports ROLLED_BACK after verifying the exact original versions/reasons and absence of newly introduced packages.
+- v1 journals created before retained snapshots can still be inspected; existing packages that need an older version cannot be rolled back from such a journal without a separately trusted old archive. Rollback is not atomic across its restore/reason/remove stages and does not auto-retry or auto-start.
+
 ## 0.20.0 - Approved Migration Transaction Executor (experimental)
 
 - Added system-migration transaction preflight/apply/recover commands; apply requires an approved plan, the full plan SHA-256 and the literal APPLY confirmation, then retains Pacman's own interactive transaction prompt.

@@ -203,5 +203,20 @@ class SystemMigrationCliTests(unittest.TestCase):
         output.assert_called_once()
 
 
+    def test_transaction_rollback_routes_execution_and_confirmation(self):
+        report = {"status": "ROLLED_BACK", "removed_packages": ["alpha"]}
+        with patch("apt_pacman_bridge.system_migration_cli.rollback_system_migration_execution", return_value=report) as rollback, \
+             patch("apt_pacman_bridge.system_migration_cli.render_executor_result") as render:
+            self.assertEqual(system_migration_cli.main([
+                "transaction", "rollback", "12345678-1234-1234-1234-123456789abc",
+                "--confirm-plan-sha256", "b" * 64, "--confirm", "ROLLBACK",
+            ]), 0)
+        rollback.assert_called_once_with(
+            "12345678-1234-1234-1234-123456789abc",
+            confirm_plan_sha256="b" * 64,
+            confirm="ROLLBACK",
+        )
+        render.assert_called_once_with(report)
+
 if __name__ == "__main__":
     unittest.main()

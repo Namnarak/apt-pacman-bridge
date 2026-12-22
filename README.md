@@ -546,7 +546,10 @@ The preflight reopens the source manifest, rechecks the current destination inve
 To apply, copy the full plan SHA-256 from the approved transaction report and provide both explicit confirmations:
 
 ~~~bash
-apt-pacman-bridge system-migration transaction apply   ~/Backups/migration-transaction.apmtx   --confirm-plan-sha256 FULL_64_CHARACTER_PLAN_SHA256   --confirm APPLY
+apt-pacman-bridge system-migration transaction apply \
+  ~/Backups/migration-transaction.apmtx \
+  --confirm-plan-sha256 FULL_64_CHARACTER_PLAN_SHA256 \
+  --confirm APPLY
 ~~~
 
 The executor stages archives in a temporary cache using Pacman's sync/download operation, verifies each archive's package name, exact version and architecture against the approved plan, and runs a complete local-archive preflight. It then revalidates the destination again, rejects downgrades using Pacman's version comparator, rechecks each staged archive SHA-256 after local preflight, and sends every staged archive to one pacman -U transaction. Pacman performs its normal package-signature checks and displays its own interactive confirmation; the bridge does not pass --noconfirm.
@@ -559,7 +562,39 @@ The bridge writes a mode-0600 execution journal before invoking Pacman. It recor
 apt-pacman-bridge system-migration transaction recover EXECUTION_UUID
 ~~~
 
-Recovery is read-only: it compares actual versions/reasons with the journal and does not retry, roll back or rewrite the journal. Do not blindly rerun an incomplete transaction; inspect the current system, resolve any partial state and create a newly reviewed plan. This executor does not provide automated rollback of a full-system migration.
+The recover command is read-only: it compares actual versions/reasons with the journal and does not mutate packages or replay a transaction. Phase 21 adds a separate, explicitly confirmed rollback command for v2 journals; see the next section. Do not blindly rerun an incomplete transaction.
+
+## 21. Migration Recovery and Rollback
+
+Phase 21 preserves exact pre-migration package archives before a Phase 20 apply can replace an installed package version. Run preflight first:
+
+~~~bash
+apt-pacman-bridge system-migration transaction preflight ~/Backups/migration-transaction.apmtx
+~~~
+
+For every package that is already installed and will change version, preflight requires the exact old package archive in one of Pacman's configured CacheDir locations. Apply copies that archive into a private per-execution snapshot directory, validates its package identity, exact installed architecture and SHA-256, copies a detached .sig sidecar when present, and runs Pacman's local archive preflight against the retained old archive before beginning the migration. If the old archive is missing or ambiguous, migration apply is blocked before downloading or installing the new package set. Keep Pacman's normal signature verification configured.
+
+After an apply, inspect its execution UUID:
+
+~~~bash
+apt-pacman-bridge system-migration transaction recover EXECUTION_UUID
+~~~
+
+To roll back, use the full plan SHA-256 printed by apply/recover and provide the literal confirmation:
+
+~~~bash
+apt-pacman-bridge system-migration transaction rollback EXECUTION_UUID \
+  --confirm-plan-sha256 FULL_64_CHARACTER_PLAN_SHA256 \
+  --confirm ROLLBACK
+~~~
+
+Rollback rechecks the live package versions and install reasons. Packages that existed before migration are restored from their exact retained archives, then their original explicit/dependency reasons are restored. Packages newly introduced by the migration are removed only after reverse-dependency checks and Pacman's -Rp dry run pass; the actual removal is a plain pacman -R transaction. Rollback never uses cascade, recursive removal, --nodeps or --noconfirm. Any package that has drifted since migration, any external package now requiring a newly introduced package, a missing/tampered snapshot, or a live Pacman lock blocks the affected rollback before it overwrites unrelated state.
+
+A rollback spans distinct Pacman restore, reason-update and removal operations, so it is journaled as phases rather than claimed to be one atomic transaction. The recover command reports the rollback stage; rerunning rollback rechecks live state and resumes only work that is still necessary. It never blindly replays a completed step. Do not run other package managers during recovery.
+
+Execution journals created by v0.20.0 use format v1 and remain readable. They do not contain retained old archives, so changed-version packages in those older journals cannot be restored by this rollback command. Newly introduced packages may be removable only after the same live-state and reverse-dependency checks. A missing pre-migration archive must be sourced separately and trusted; this bridge will not guess or download an arbitrary old version.
+
+No live package apply or rollback was run as part of this release; apply/rollback flows are tested with Pacman fixtures. The live-host validation is read-only.
 
 ## Current limitations
 
