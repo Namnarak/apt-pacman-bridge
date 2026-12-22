@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "apt-pacman-bridge"
+version = "0.17.0"
+description = "APT command compatibility and repository bridge for pacman-based systems"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "GPL-3.0-only"
+license-files = ["LICENSE"]
+authors = [{name = "Cytech Team"}]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Topic :: System :: Software Distribution",
+]
+
+[project.scripts]
+apt-pacman-bridge = "apt_pacman_bridge.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
